@@ -18,40 +18,36 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Accept Android SDK licenses
+        run: |
+          SDK_MANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDK_MANAGER" ]; then
+            yes | "$SDK_MANAGER" --licenses > /dev/null 2>&1 || true
+          fi
 
       - name: Setup Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.3.1'
 
-      - name: Prepare debug keystore
-        run: base64 -d debug.keystore.base64 > debug.keystore
-
-      - name: Build Release APK (when signing secrets are set)
-        if: ${{ secrets.KEYSTORE_BASE64 != '' && secrets.STORE_PASSWORD != '' && secrets.KEY_PASSWORD != '' }}
+      - name: Build APK
         env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > my-upload-key.jks
-          gradle assembleRelease --no-daemon
+          touch .env
+          base64 -d debug.keystore.base64 > debug.keystore
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
+            gradle assembleRelease --no-daemon --stacktrace
+          else
+            gradle assembleDebug --no-daemon --stacktrace
+          fi
 
-      - name: Upload Release APK
-        if: ${{ secrets.KEYSTORE_BASE64 != '' && secrets.STORE_PASSWORD != '' && secrets.KEY_PASSWORD != '' }}
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AllVideoDownloaderHD-release-apk
-          path: app/build/outputs/apk/release/app-release.apk
-
-      - name: Build Debug APK (fallback when release secrets are not set)
-        if: ${{ secrets.KEYSTORE_BASE64 == '' }}
-        run: gradle assembleDebug --no-daemon
-
-      - name: Upload Debug APK
-        if: ${{ secrets.KEYSTORE_BASE64 == '' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: AllVideoDownloaderHD-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: AllVideoDownloaderHD-APK
+          path: app/build/outputs/apk/*/*.apk
+          if-no-files-found: error
