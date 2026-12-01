@@ -215,11 +215,7 @@ class DownloadRepository(private val app: Application) {
         connections: Int,
         speedLimitMbPerSec: Int
     ) {
-        val fetchedTitle = YoutubeDlExtractor.fetchTitle(app, initialTask.url)
-            ?.takeIf { it.isNotBlank() } ?: initialTask.title
-
         var current = initialTask.copy(
-            title = fetchedTitle,
             status = DownloadStatus.DOWNLOADING,
             activeThreads = connections
         )
@@ -566,7 +562,15 @@ class DownloadRepository(private val app: Application) {
             return raw.lines()
                 .flatMap { it.split(Regex("""\s+""")) }
                 .map { it.trim() }
-                .filter { it.startsWith("http://", true) || it.startsWith("https://", true) }
+                .filter { it.isNotEmpty() }
+                .mapNotNull { token ->
+                    when {
+                        token.startsWith("http://", true) || token.startsWith("https://", true) -> token
+                        Regex("""^\d{1,3}(\.\d{1,3}){3}(:\d+)?(/.*)?$""").matches(token) -> "http://$token"
+                        Regex("""^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(/.*)?$""").matches(token) -> "https://$token"
+                        else -> null
+                    }
+                }
                 .distinct()
         }
     }

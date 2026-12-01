@@ -57,7 +57,11 @@ class DownloadNotificationService : Service() {
                 } else {
                     0
                 }
-                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+                runCatching {
+                    ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+                }.onFailure {
+                    releaseLocks()
+                }
             }
         }
         return START_STICKY

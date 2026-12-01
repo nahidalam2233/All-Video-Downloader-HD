@@ -12,7 +12,7 @@ class ExampleUnitTest {
         val raw = """
             https://cdn.example.com/movie.mp4
             invalid-line
-            http://172.16.50.4/bdix/episode01.mkv
+            172.16.50.4/bdix/episode01.mkv
             https://cdn.example.com/movie.mp4
         """.trimIndent()
         val parsed = DownloadRepository.parseUrls(raw)
