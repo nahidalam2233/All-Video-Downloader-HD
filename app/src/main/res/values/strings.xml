@@ -1,0 +1,27 @@
+<resources>
+    <string name="app_name">All Video HD</string>
+    <string name="topbar_title">All Video Downloader HD</string>
+    <string name="paste_link_hint">লিংক পেস্ট করুন (একাধিক লিংক = ব্যাচ)</string>
+    <string name="paste_link_subhint">Paste one or multiple video, playlist, or BDIX links</string>
+    <string name="action_paste">Paste from clipboard</string>
+    <string name="action_clear">Clear input</string>
+    <string name="action_download">Download</string>
+    <string name="action_cancel">Cancel download</string>
+    <string name="action_pause">Pause download</string>
+    <string name="action_resume">Resume download</string>
+    <string name="action_retry">Retry download</string>
+    <string name="action_open">Open media</string>
+    <string name="action_share">Share file</string>
+    <string name="action_delete">Delete download</string>
+    <string name="tab_downloader">Downloader</string>
+    <string name="tab_library">Library</string>
+    <string name="mode_bdix">BDIX Mode</string>
+    <string name="mode_merge">Network Merge</string>
+    <string name="opt_subtitles">Subtitles</string>
+    <string name="opt_playlist">Playlist</string>
+    <string name="opt_thumbnail">Thumbnail</string>
+    <string name="empty_queue_title">Ready for High-Speed Downloads</string>
+    <string name="empty_queue_subtitle">Paste direct MP4/MKV/M3U8 links or BDIX server URLs above. Multiple lines automatically queue as a batch.</string>
+    <string name="empty_library_title">No Saved Media Yet</string>
+    <string name="empty_library_subtitle">Completed videos, audio tracks, and subtitles appear here for instant playback and sharing.</string>
+</resources>

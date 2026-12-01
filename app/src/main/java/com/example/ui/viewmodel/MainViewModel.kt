@@ -1,0 +1,252 @@
+package com.example.ui.viewmodel
+
+import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.core.content.FileProvider
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.AvdApplication
+import com.example.data.network.NetworkSummary
+import com.example.data.repository.DownloadRepository
+import com.example.model.DownloadOptions
+import com.example.model.DownloadStatus
+import com.example.model.DownloadTask
+import com.example.model.Quality
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import java.io.File
+
+enum class AppDestination(val label: String) {
+    DOWNLOADER("Downloader"),
+    LIBRARY("Library")
+}
+
+enum class LibraryFilter(val label: String) {
+    ALL("All"),
+    VIDEO("Video"),
+    AUDIO("Audio"),
+    SUBTITLES("Subtitled")
+}
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val repository: DownloadRepository =
+        (application as? AvdApplication)?.downloadRepository ?: DownloadRepository(application)
+
+    val tasks: StateFlow<List<DownloadTask>> = repository.tasks.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000L),
+        initialValue = emptyList()
+    )
+
+    private val _options = MutableStateFlow(DownloadOptions())
+    val options: StateFlow<DownloadOptions> = _options.asStateFlow()
+
+    private val _bdix = MutableStateFlow(false)
+    val bdix: StateFlow<Boolean> = _bdix.asStateFlow()
+
+    private val _merge = MutableStateFlow(false)
+    val merge: StateFlow<Boolean> = _merge.asStateFlow()
+
+    private val _mergeThreads = MutableStateFlow(4)
+    val mergeThreads: StateFlow<Int> = _mergeThreads.asStateFlow()
+
+    private val _speedLimitMb = MutableStateFlow(0)
+    val speedLimitMb: StateFlow<Int> = _speedLimitMb.asStateFlow()
+
+    val networkSummary: StateFlow<NetworkSummary> = repository.networkSummary
+
+    private val _destination = MutableStateFlow(AppDestination.DOWNLOADER)
+    val destination: StateFlow<AppDestination> = _destination.asStateFlow()
+
+    private val _libraryFilter = MutableStateFlow(LibraryFilter.ALL)
+    val libraryFilter: StateFlow<LibraryFilter> = _libraryFilter.asStateFlow()
+
+    private val _events = MutableSharedFlow<String>()
+    val events: SharedFlow<String> = _events.asSharedFlow()
+
+    val completedTasks: StateFlow<List<DownloadTask>> = combine(
+        tasks,
+        _libraryFilter
+    ) { all, filter ->
+        val done = all.filter { it.status == DownloadStatus.COMPLETED }
+        when (filter) {
+            LibraryFilter.ALL -> done
+            LibraryFilter.VIDEO -> done.filter { !it.isAudio }
+            LibraryFilter.AUDIO -> done.filter { it.isAudio }
+            LibraryFilter.SUBTITLES -> done.filter { it.subtitlePath != null }
+        }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000L),
+        initialValue = emptyList()
+    )
+
+    val totalActiveSpeedBps: StateFlow<Long> = tasks.combine(_merge) { list, _ ->
+        list.filter { it.status == DownloadStatus.DOWNLOADING }
+            .sumOf { it.speedBytesPerSec }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000L),
+        initialValue = 0L
+    )
+
+    init {
+        viewModelScope.launch {
+            repository.preferences.collect { pref ->
+                _options.value = pref.options
+                _bdix.value = pref.bdixMode
+                _merge.value = pref.networkMerge
+                _mergeThreads.value = pref.mergeThreads
+                _speedLimitMb.value = pref.speedLimitMbPerSec
+            }
+        }
+    }
+
+    fun selectDestination(dest: AppDestination) {
+        _destination.value = dest
+    }
+
+    fun selectLibraryFilter(filter: LibraryFilter) {
+        _libraryFilter.value = filter
+    }
+
+    fun setQuality(quality: Quality) {
+        val updated = _options.value.copy(quality = quality)
+        _options.value = updated
+        viewModelScope.launch { repository.saveOptions(updated) }
+    }
+
+    fun toggleSubtitles() {
+        val updated = _options.value.copy(subtitles = !_options.value.subtitles)
+        _options.value = updated
+        viewModelScope.launch { repository.saveOptions(updated) }
+    }
+
+    fun togglePlaylist() {
+        val updated = _options.value.copy(playlist = !_options.value.playlist)
+        _options.value = updated
+        viewModelScope.launch { repository.saveOptions(updated) }
+    }
+
+    fun toggleEmbedThumb() {
+        val updated = _options.value.copy(embedThumb = !_options.value.embedThumb)
+        _options.value = updated
+        viewModelScope.launch { repository.saveOptions(updated) }
+    }
+
+    fun toggleBdix() {
+        val next = !_bdix.value
+        _bdix.value = next
+        viewModelScope.launch { repository.setBdixMode(next) }
+    }
+
+    fun toggleMerge() {
+        val next = !_merge.value
+        _merge.value = next
+        viewModelScope.launch { repository.setNetworkMerge(next) }
+    }
+
+    fun setMergeThreads(threads: Int) {
+        _mergeThreads.value = threads.coerceIn(2, 8)
+        viewModelScope.launch { repository.setMergeThreads(threads) }
+    }
+
+    fun setSpeedLimitMb(limitMb: Int) {
+        _speedLimitMb.value = limitMb.coerceIn(0, 50)
+        viewModelScope.launch { repository.setSpeedLimitMbPerSec(limitMb) }
+    }
+
+    fun refreshNetwork() = repository.refreshNetwork()
+
+    fun add(input: String) {
+        val count = repository.enqueueBatch(
+            rawInput = input,
+            options = _options.value,
+            bdixMode = _bdix.value,
+            networkMerge = _merge.value,
+            mergeThreads = _mergeThreads.value,
+            speedLimitMbPerSec = _speedLimitMb.value
+        )
+        viewModelScope.launch {
+            if (count == 0) {
+                _events.emit("Enter at least one valid http:// or https:// link")
+            } else {
+                val suffix = if (count > 1) " ($count links queued)" else ""
+                _events.emit("Download started$suffix")
+            }
+        }
+    }
+
+    fun pause(id: String) = repository.pause(id)
+
+    fun resume(id: String) = repository.retryOrResume(
+        id = id,
+        options = _options.value,
+        bdixMode = _bdix.value,
+        networkMerge = _merge.value,
+        mergeThreads = _mergeThreads.value,
+        speedLimitMbPerSec = _speedLimitMb.value
+    )
+
+    fun cancel(id: String) = repository.cancel(id)
+
+    fun delete(id: String) = repository.delete(id)
+
+    fun clearFinished() {
+        repository.clearFinished()
+        viewModelScope.launch { _events.emit("Cleared finished downloads") }
+    }
+
+    fun openMedia(context: Context, task: DownloadTask) {
+        val uri = resolvePlayableUri(context, task) ?: run {
+            viewModelScope.launch { _events.emit("File not found on device") }
+            return
+        }
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, task.mimeType.ifBlank { "video/*" })
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }.onFailure {
+            viewModelScope.launch { _events.emit("No compatible media player installed") }
+        }
+    }
+
+    fun shareMedia(context: Context, task: DownloadTask) {
+        val uri = resolvePlayableUri(context, task) ?: run {
+            viewModelScope.launch { _events.emit("File not available to share") }
+            return
+        }
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = task.mimeType.ifBlank { "video/*" }
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, task.title)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(intent, "Share ${task.title}").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(chooser) }
+    }
+
+    private fun resolvePlayableUri(context: Context, task: DownloadTask): Uri? {
+        val localFile = task.localFilePath?.let { File(it) }?.takeIf { it.exists() }
+        if (localFile != null) {
+            return runCatching {
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", localFile)
+            }.getOrNull()
+        }
+        return task.mediaUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
+    }
+}

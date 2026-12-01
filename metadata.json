@@ -1,0 +1,6 @@
+{
+  "name": "All Video HD",
+  "description": "Batch HD video & media downloader with BDIX acceleration, multi-connection Network Merge, HLS/playlist extraction, subtitle & thumbnail support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
