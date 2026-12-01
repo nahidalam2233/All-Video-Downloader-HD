@@ -2,6 +2,7 @@ package com.example.data.download
 
 import android.content.Context
 import android.net.Network
+import com.example.data.network.MediaExtractor
 import com.example.data.network.NetworkManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -21,7 +22,8 @@ class HlsDownloader(
     private val networkManager: NetworkManager,
     private val networks: List<Network?>,
     private val bdixMode: Boolean,
-    private val parallelWorkers: Int
+    private val parallelWorkers: Int,
+    private val headers: Map<String, String> = emptyMap()
 ) {
 
     suspend fun download(
@@ -71,11 +73,13 @@ class HlsDownloader(
                             completedCount.incrementAndGet()
                             continue
                         }
-                        val req = Request.Builder()
+                        val reqBuilder = Request.Builder()
                             .url(segments[idx])
-                            .header("User-Agent", "AllVideoDownloaderHD/1.0")
-                            .build()
-                        client.newCall(req).execute().use { resp ->
+                            .header("User-Agent", headers["User-Agent"] ?: MediaExtractor.DEFAULT_BROWSER_UA)
+                        headers.forEach { (k, v) ->
+                            if (!k.equals("User-Agent", ignoreCase = true)) reqBuilder.header(k, v)
+                        }
+                        client.newCall(reqBuilder.build()).execute().use { resp ->
                             if (!resp.isSuccessful) error("Segment $idx failed (HTTP ${resp.code})")
                             val body = resp.body ?: error("Empty HLS segment $idx")
                             FileOutputStream(segFile).use { fos ->

@@ -17,10 +17,16 @@ data class ExtractedMedia(
     val isHls: Boolean = false,
     val hlsSegments: List<String> = emptyList(),
     val thumbnailUrl: String? = null,
-    val subtitleUrl: String? = null
+    val subtitleUrl: String? = null,
+    val secondaryAudioUrl: String? = null,
+    val secondaryAudioBytes: Long = -1L,
+    val headers: Map<String, String> = emptyMap(),
+    val extractAudioOnly: Boolean = false
 )
 
 class MediaExtractor(private val networkManager: NetworkManager) {
+
+    private val youtubeExtractor = YouTubeExtractor()
 
     private val directMediaRegex = Regex(
         """\.(mp4|mkv|webm|mov|avi|flv|m4v|3gp|mp3|m4a|aac|flac|ogg|wav|zip|iso|rar|7z|apk|pdf)(\?.*)?$""",
@@ -60,47 +66,56 @@ class MediaExtractor(private val networkManager: NetworkManager) {
             bdixMode = bdixMode
         )
 
+        if (youtubeExtractor.isYouTubeUrl(url)) {
+            return youtubeExtractor.extract(client, url, options, ::resolveHls)
+        }
+
         if (hlsRegex.containsMatchIn(url)) {
             return listOf(resolveHls(client, url, url, options))
         }
 
-        if (isDirectMediaUrl(url)) {
-            val probe = probeDirectUrl(client, url)
-            return listOf(probe)
+        val headProbe = runCatching { probeHeadOnly(client, url) }.getOrNull()
+        val ct = headProbe?.contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+
+        if (ct.contains("mpegurl") || ct.contains("x-mpegurl")) {
+            return listOf(resolveHls(client, url, headProbe?.finalUrl ?: url, options))
         }
 
-        // Probe headers first to see if it's a direct binary/video without extension
-        val headProbe = runCatching { probeHeadOnly(client, url) }.getOrNull()
-        if (headProbe != null) {
-            val ct = headProbe.contentType.lowercase()
-            if (ct.contains("mpegurl") || ct.contains("x-mpegurl")) {
-                return listOf(resolveHls(client, url, url, options))
-            }
-            if (ct.startsWith("video/") ||
+        val isHtmlResponse = ct.startsWith("text/html") || ct.startsWith("application/xhtml")
+        val isConfirmedBinaryOrMedia = !isHtmlResponse && (
+            ct.startsWith("video/") ||
                 ct.startsWith("audio/") ||
                 ct.contains("octet-stream") ||
                 ct.contains("application/zip") ||
                 ct.contains("application/x-rar") ||
                 ct.contains("application/pdf") ||
-                headProbe.contentDispositionFilename != null
-            ) {
-                val filename = sanitizeFilename(
-                    headProbe.contentDispositionFilename ?: deriveFileName(url, ct)
+                headProbe?.contentDispositionFilename != null ||
+                (isDirectMediaUrl(url) && ct.isBlank())
+            )
+
+        if (isConfirmedBinaryOrMedia && headProbe != null) {
+            val filename = sanitizeFilename(
+                headProbe.contentDispositionFilename ?: deriveFileName(headProbe.finalUrl, ct)
+            )
+            val mime = if (ct.isNotBlank() && ct != "application/octet-stream") ct else guessMimeFromFilename(filename)
+            return listOf(
+                ExtractedMedia(
+                    sourceUrl = url,
+                    mediaUrl = headProbe.finalUrl,
+                    title = filename,
+                    mimeType = mime,
+                    totalBytes = headProbe.contentLength,
+                    acceptRanges = headProbe.acceptRanges,
+                    headers = defaultHeaders(url)
                 )
-                return listOf(
-                    ExtractedMedia(
-                        sourceUrl = url,
-                        mediaUrl = headProbe.finalUrl,
-                        title = filename,
-                        mimeType = ct.ifBlank { guessMimeFromFilename(filename) },
-                        totalBytes = headProbe.contentLength,
-                        acceptRanges = headProbe.acceptRanges
-                    )
-                )
-            }
+            )
         }
 
-        // Otherwise fetch HTML page / BDIX directory index and extract media links
+        if (isDirectMediaUrl(url) && !isHtmlResponse) {
+            return listOf(probeDirectUrl(client, url, defaultHeaders(url)))
+        }
+
+        // Otherwise fetch HTML page / BDIX directory index and extract verified media links
         return extractFromHtmlPage(client, url, options)
     }
 
@@ -111,9 +126,10 @@ class MediaExtractor(private val networkManager: NetworkManager) {
         options: DownloadOptions,
         fallbackTitle: String? = null,
         fallbackThumb: String? = null,
-        fallbackSub: String? = null
+        fallbackSub: String? = null,
+        headers: Map<String, String> = defaultHeaders(sourceUrl)
     ): ExtractedMedia {
-        val body = fetchText(client, m3u8Url)
+        val body = fetchText(client, m3u8Url, headers)
         val baseUri = URI(m3u8Url)
         val lines = body.lines().map { it.trim() }.filter { it.isNotEmpty() }
 
@@ -158,7 +174,8 @@ class MediaExtractor(private val networkManager: NetworkManager) {
                     options = options,
                     fallbackTitle = fallbackTitle,
                     fallbackThumb = fallbackThumb,
-                    fallbackSub = subtitleUrl
+                    fallbackSub = subtitleUrl,
+                    headers = headers
                 )
             }
         }
@@ -182,7 +199,8 @@ class MediaExtractor(private val networkManager: NetworkManager) {
             isHls = true,
             hlsSegments = segments,
             thumbnailUrl = fallbackThumb,
-            subtitleUrl = subtitleUrl
+            subtitleUrl = subtitleUrl,
+            headers = headers
         )
     }
 
@@ -193,10 +211,9 @@ class MediaExtractor(private val networkManager: NetworkManager) {
     ): List<ExtractedMedia> {
         val req = Request.Builder()
             .url(url)
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
-            )
+            .header("User-Agent", DEFAULT_BROWSER_UA)
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "en-US,en;q=0.9")
             .build()
 
         val (finalUrl, html) = client.newCall(req).execute().use { resp ->
@@ -206,18 +223,19 @@ class MediaExtractor(private val networkManager: NetworkManager) {
         }
 
         val baseUri = URI(finalUrl)
-        val pageTitle = Regex("""<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+        val rawTitle = Regex("""<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
             .find(html)?.groupValues?.getOrNull(1)
             ?: Regex("""<title[^>]*>([^<]+)</title>""", RegexOption.IGNORE_CASE)
                 .find(html)?.groupValues?.getOrNull(1)
-            ?: deriveFileName(finalUrl, "video/mp4")
+            ?: ""
+        val pageTitle = decodeHtmlEntities(rawTitle).trim()
 
         val thumbUrl = if (options.embedThumb) {
             val rawThumb = Regex("""<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
                 .find(html)?.groupValues?.getOrNull(1)
                 ?: Regex("""poster=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
                     .find(html)?.groupValues?.getOrNull(1)
-            rawThumb?.let { resolveRelative(baseUri, it) }
+            rawThumb?.let { resolveRelative(baseUri, unescapeEmbeddedUrl(it)) }
         } else null
 
         val subUrl = if (options.subtitles) {
@@ -225,23 +243,29 @@ class MediaExtractor(private val networkManager: NetworkManager) {
                 .find(html)?.groupValues?.getOrNull(1)
                 ?: Regex("""href=["']([^"']+\.(?:srt|vtt))["']""", RegexOption.IGNORE_CASE)
                     .find(html)?.groupValues?.getOrNull(1)
-            rawSub?.let { resolveRelative(baseUri, it) }
+            rawSub?.let { resolveRelative(baseUri, unescapeEmbeddedUrl(it)) }
         } else null
 
         val candidates = linkedSetOf<String>()
 
-        // 1. OpenGraph / Twitter stream / JSON-LD contentUrl
         listOf(
-            Regex("""<meta[^>]+property=["']og:video(?::url|:secure_url)?["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""<meta[^>]+property=["'](?:og:video(?::url|:secure_url)?|twitter:player:stream)["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
             Regex("""<source[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
             Regex("""<video[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
-            Regex(""""contentUrl"\s*:\s*"([^"]+)""""),
-            Regex("""href=["']([^"']+\.(?:mp4|mkv|webm|mov|avi|mp3|m4a|m3u8)(?:\?[^"']*)?)["']""", RegexOption.IGNORE_CASE),
-            Regex("""(https?://[^\s"'<>\\]+\.(?:mp4|m3u8|mkv|webm|mp3)(?:\?[^\s"'<>\\]*)?)""", RegexOption.IGNORE_CASE)
+            Regex("""<audio[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex(""""(?:playable_url_quality_hd|playable_url|browser_native_hd_url|browser_native_sd_url|hd_src|sd_src|video_url|contentUrl)"\s*:\s*"([^"]+)""""),
+            Regex(""""(?:file|src)"\s*:\s*"(https?://[^"]+\.(?:mp4|m3u8|mkv|webm|mp3|m4a)[^"]*)"""", RegexOption.IGNORE_CASE),
+            Regex("""href=["']([^"']+\.(?:mp4|mkv|webm|mov|avi|mp3|m4a|m3u8|zip|rar|apk)(?:\?[^"']*)?)["']""", RegexOption.IGNORE_CASE),
+            Regex("""(https?:\\?/\\?/[^\s"'<>\\]+\.(?:mp4|m3u8|mkv|webm|mp3|m4a)(?:\?[^\s"'<>\\]*)?)""", RegexOption.IGNORE_CASE)
         ).forEach { regex ->
             regex.findAll(html).forEach { match ->
-                val raw = match.groupValues.getOrNull(1)?.replace("\\/", "/") ?: return@forEach
-                if (!raw.startsWith("blob:") && !raw.startsWith("data:")) {
+                val raw = unescapeEmbeddedUrl(match.groupValues.getOrNull(1).orEmpty())
+                if (raw.isNotBlank() &&
+                    !raw.startsWith("blob:", true) &&
+                    !raw.startsWith("data:", true) &&
+                    !raw.endsWith(".js", true) &&
+                    !raw.endsWith(".css", true)
+                ) {
                     candidates.add(resolveRelative(baseUri, raw))
                 }
             }
@@ -251,62 +275,98 @@ class MediaExtractor(private val networkManager: NetworkManager) {
             error("No downloadable video or media stream found on this page")
         }
 
+        val headers = mapOf(
+            "User-Agent" to DEFAULT_BROWSER_UA,
+            "Referer" to finalUrl
+        )
+
         // If playlist mode is enabled and multiple media links are found (e.g. BDIX directory index)
         if (options.playlist && candidates.size > 1) {
-            return candidates.take(20).map { candidate ->
-                if (hlsRegex.containsMatchIn(candidate)) {
-                    resolveHls(client, url, candidate, options, null, thumbUrl, subUrl)
-                } else {
-                    probeDirectUrl(client, candidate).copy(
-                        sourceUrl = url,
-                        thumbnailUrl = thumbUrl,
-                        subtitleUrl = subUrl
-                    )
-                }
+            val resolved = candidates.take(20).mapNotNull { candidate ->
+                runCatching {
+                    verifyAndBuildCandidate(client, url, candidate, options, pageTitle, thumbUrl, subUrl, headers)
+                }.getOrNull()
             }
+            if (resolved.isNotEmpty()) return resolved
         }
 
-        // Choose best candidate matching requested quality
-        val filtered = if (options.quality.isAudioOnly) {
-            candidates.filter {
+        // Order candidates by requested quality preference, then probe until a real non-HTML media stream responds
+        val prioritized = if (options.quality.isAudioOnly) {
+            val audioFirst = candidates.filter {
                 it.contains(".mp3", true) || it.contains(".m4a", true) || it.contains("audio", true)
-            }.ifEmpty { candidates.toList() }
+            }
+            (audioFirst + candidates).distinct()
         } else {
-            val qualityToken = when (options.quality) {
+            val qualityTokens = when (options.quality) {
                 Quality.UHD_8K -> listOf("4320", "8k")
                 Quality.UHD_4K -> listOf("2160", "4k", "uhd")
                 Quality.QHD_1440 -> listOf("1440", "2k", "qhd")
-                Quality.FHD_1080 -> listOf("1080", "fhd")
+                Quality.FHD_1080 -> listOf("1080", "fhd", "hd")
                 Quality.HD_720 -> listOf("720", "hd")
                 Quality.MP4 -> listOf(".mp4")
                 else -> emptyList()
             }
-            val matched = candidates.filter { link ->
-                qualityToken.any { tok -> link.contains(tok, ignoreCase = true) }
+            val matched = if (qualityTokens.isEmpty()) emptyList() else candidates.filter { link ->
+                qualityTokens.any { tok -> link.contains(tok, ignoreCase = true) }
             }
-            matched.ifEmpty { candidates.toList() }
+            (matched + candidates).distinct()
         }
 
-        val bestUrl = filtered.first()
-        return if (hlsRegex.containsMatchIn(bestUrl)) {
-            listOf(resolveHls(client, url, bestUrl, options, pageTitle, thumbUrl, subUrl))
-        } else {
-            val probed = probeDirectUrl(client, bestUrl)
-            val cleanTitle = if (probed.title.startsWith("video_") && pageTitle.isNotBlank()) {
-                val ext = probed.title.substringAfterLast('.', "mp4")
-                sanitizeFilename("$pageTitle.$ext")
-            } else {
-                probed.title
-            }
-            listOf(
-                probed.copy(
-                    sourceUrl = url,
-                    title = cleanTitle,
-                    thumbnailUrl = thumbUrl,
-                    subtitleUrl = subUrl
-                )
-            )
+        for (candidate in prioritized) {
+            val resolved = runCatching {
+                verifyAndBuildCandidate(client, url, candidate, options, pageTitle, thumbUrl, subUrl, headers)
+            }.getOrNull()
+            if (resolved != null) return listOf(resolved)
         }
+
+        error("Found page links, but none returned a playable media stream")
+    }
+
+    private fun verifyAndBuildCandidate(
+        client: OkHttpClient,
+        sourceUrl: String,
+        candidateUrl: String,
+        options: DownloadOptions,
+        pageTitle: String,
+        thumbUrl: String?,
+        subUrl: String?,
+        headers: Map<String, String>
+    ): ExtractedMedia? {
+        if (hlsRegex.containsMatchIn(candidateUrl)) {
+            return resolveHls(client, sourceUrl, candidateUrl, options, pageTitle.ifBlank { null }, thumbUrl, subUrl, headers)
+        }
+
+        val probe = probeHeadOnly(client, candidateUrl, headers)
+        val ct = probe.contentType.substringBefore(';').trim().lowercase()
+        if (ct.contains("mpegurl") || ct.contains("x-mpegurl")) {
+            return resolveHls(client, sourceUrl, probe.finalUrl, options, pageTitle.ifBlank { null }, thumbUrl, subUrl, headers)
+        }
+        // Reject webpages disguised behind candidate URLs
+        if (ct.startsWith("text/html") || ct.startsWith("application/xhtml")) {
+            return null
+        }
+
+        val rawName = probe.contentDispositionFilename ?: deriveFileName(probe.finalUrl, ct)
+        val probedTitle = sanitizeFilename(rawName)
+        val cleanTitle = if (probedTitle.startsWith("video_") && pageTitle.isNotBlank()) {
+            val ext = probedTitle.substringAfterLast('.', "mp4")
+            sanitizeFilename("$pageTitle.$ext")
+        } else {
+            probedTitle
+        }
+        val mime = if (ct.isNotBlank() && ct != "application/octet-stream") ct else guessMimeFromFilename(cleanTitle)
+
+        return ExtractedMedia(
+            sourceUrl = sourceUrl,
+            mediaUrl = probe.finalUrl,
+            title = cleanTitle,
+            mimeType = mime,
+            totalBytes = probe.contentLength,
+            acceptRanges = probe.acceptRanges,
+            thumbnailUrl = thumbUrl,
+            subtitleUrl = subUrl,
+            headers = headers
+        )
     }
 
     private data class HeadProbeResult(
@@ -317,14 +377,15 @@ class MediaExtractor(private val networkManager: NetworkManager) {
         val contentDispositionFilename: String?
     )
 
-    private fun probeHeadOnly(client: OkHttpClient, url: String): HeadProbeResult {
-        val headReq = Request.Builder()
-            .url(url)
-            .head()
-            .header("User-Agent", "AllVideoDownloaderHD/1.0")
-            .build()
+    private fun probeHeadOnly(
+        client: OkHttpClient,
+        url: String,
+        headers: Map<String, String> = defaultHeaders(url)
+    ): HeadProbeResult {
+        val headBuilder = Request.Builder().url(url).head()
+        headers.forEach { (k, v) -> headBuilder.header(k, v) }
 
-        client.newCall(headReq).execute().use { resp ->
+        client.newCall(headBuilder.build()).execute().use { resp ->
             if (resp.isSuccessful) {
                 val len = resp.header("Content-Length")?.toLongOrNull() ?: -1L
                 val acceptRanges = resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
@@ -341,14 +402,16 @@ class MediaExtractor(private val networkManager: NetworkManager) {
         }
 
         // Fallback to GET Range: bytes=0-0 (many BDIX/CDN servers disallow HEAD)
-        val rangeReq = Request.Builder()
+        val rangeBuilder = Request.Builder()
             .url(url)
             .get()
             .header("Range", "bytes=0-0")
-            .header("User-Agent", "AllVideoDownloaderHD/1.0")
-            .build()
+        headers.forEach { (k, v) -> rangeBuilder.header(k, v) }
 
-        client.newCall(rangeReq).execute().use { resp ->
+        client.newCall(rangeBuilder.build()).execute().use { resp ->
+            if (!resp.isSuccessful && resp.code != 206) {
+                error("HTTP ${resp.code} probing media")
+            }
             val contentRange = resp.header("Content-Range")
             val totalFromRange = contentRange?.substringAfter('/')?.toLongOrNull()
             val len = totalFromRange ?: resp.header("Content-Length")?.toLongOrNull() ?: -1L
@@ -366,10 +429,17 @@ class MediaExtractor(private val networkManager: NetworkManager) {
         }
     }
 
-    private fun probeDirectUrl(client: OkHttpClient, url: String): ExtractedMedia {
-        val probe = runCatching { probeHeadOnly(client, url) }.getOrNull()
+    private fun probeDirectUrl(
+        client: OkHttpClient,
+        url: String,
+        headers: Map<String, String> = defaultHeaders(url)
+    ): ExtractedMedia {
+        val probe = runCatching { probeHeadOnly(client, url, headers) }.getOrNull()
         val finalUrl = probe?.finalUrl ?: url
         val ct = probe?.contentType?.substringBefore(';')?.trim().orEmpty()
+        if (ct.startsWith("text/html", true)) {
+            error("Link points to an HTML webpage instead of a direct media file")
+        }
         val rawName = probe?.contentDispositionFilename ?: deriveFileName(finalUrl, ct)
         val title = sanitizeFilename(rawName)
         val mime = if (ct.isNotBlank() && ct != "application/octet-stream") ct else guessMimeFromFilename(title)
@@ -379,19 +449,43 @@ class MediaExtractor(private val networkManager: NetworkManager) {
             title = title,
             mimeType = mime,
             totalBytes = probe?.contentLength ?: -1L,
-            acceptRanges = probe?.acceptRanges ?: false
+            acceptRanges = probe?.acceptRanges ?: false,
+            headers = headers
         )
     }
 
-    private fun fetchText(client: OkHttpClient, url: String): String {
-        val req = Request.Builder()
-            .url(url)
-            .header("User-Agent", "AllVideoDownloaderHD/1.0")
-            .build()
-        return client.newCall(req).execute().use { resp ->
+    private fun fetchText(
+        client: OkHttpClient,
+        url: String,
+        headers: Map<String, String> = defaultHeaders(url)
+    ): String {
+        val builder = Request.Builder().url(url)
+        headers.forEach { (k, v) -> builder.header(k, v) }
+        return client.newCall(builder.build()).execute().use { resp ->
             if (!resp.isSuccessful) error("HTTP ${resp.code}")
             resp.body?.string() ?: ""
         }
+    }
+
+    private fun defaultHeaders(refererUrl: String): Map<String, String> = mapOf(
+        "User-Agent" to DEFAULT_BROWSER_UA,
+        "Referer" to refererUrl
+    )
+
+    private fun unescapeEmbeddedUrl(raw: String): String {
+        return raw.trim()
+            .replace("\\/", "/")
+            .replace("\\u0026", "&")
+            .replace("\\u003d", "=")
+            .replace("&amp;", "&")
+    }
+
+    private fun decodeHtmlEntities(raw: String): String {
+        return raw.replace("&amp;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
     }
 
     private fun resolveRelative(base: URI, target: String): String {
@@ -448,11 +542,16 @@ class MediaExtractor(private val networkManager: NetworkManager) {
     }
 
     private fun normalizeUrl(raw: String): String {
-        val trimmed = raw.trim()
+        val trimmed = raw.trim().replace(" ", "%20")
         return if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
             trimmed
         } else {
             "http://$trimmed"
         }
+    }
+
+    companion object {
+        const val DEFAULT_BROWSER_UA =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     }
 }

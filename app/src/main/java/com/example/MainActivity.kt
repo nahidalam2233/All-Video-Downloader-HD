@@ -64,6 +64,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ui.components.InAppMediaPlayerDialog
 import com.example.ui.components.NetworkSettingsSheet
 import com.example.ui.screens.DownloaderScreen
 import com.example.ui.screens.LibraryScreen
@@ -125,6 +126,7 @@ fun AllVideoDownloaderApp(
     val destination by vm.destination.collectAsStateWithLifecycle()
     val libraryFilter by vm.libraryFilter.collectAsStateWithLifecycle()
     val totalSpeedBps by vm.totalActiveSpeedBps.collectAsStateWithLifecycle()
+    val activePlayer by vm.activePlayer.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -322,6 +324,15 @@ fun AllVideoDownloaderApp(
             onRefreshNetwork = vm::refreshNetwork,
             onClearFinished = vm::clearFinished,
             onDismiss = { showSettingsSheet = false }
+        )
+    }
+
+    activePlayer?.let { (playerTask, playableUri) ->
+        InAppMediaPlayerDialog(
+            task = playerTask,
+            playableUri = playableUri,
+            onOpenExternal = { vm.openMediaExternal(context, playerTask) },
+            onDismiss = vm::dismissPlayer
         )
     }
 }

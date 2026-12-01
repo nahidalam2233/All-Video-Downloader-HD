@@ -1,8 +1,11 @@
 package com.example
 
+import com.example.data.network.YouTubeExtractor
 import com.example.data.repository.DownloadRepository
 import com.example.model.DownloadTask
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ExampleUnitTest {
@@ -23,6 +26,19 @@ class ExampleUnitTest {
             ),
             parsed
         )
+    }
+
+    @Test
+    fun `youtube extractor parses watch, youtu_be, shorts, and live links`() {
+        val yt = YouTubeExtractor()
+        assertTrue(yt.isYouTubeUrl("https://youtu.be/e6znSScwfSY?si=cGN7gzd9bCpKXnre"))
+        assertTrue(yt.isYouTubeUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+        assertFalse(yt.isYouTubeUrl("http://172.16.50.4/movie.mp4"))
+
+        assertEquals("e6znSScwfSY", yt.extractVideoId("https://youtu.be/e6znSScwfSY?si=cGN7gzd9bCpKXnre"))
+        assertEquals("dQw4w9WgXcQ", yt.extractVideoId("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=10s"))
+        assertEquals("abcDEF12345", yt.extractVideoId("https://youtube.com/shorts/abcDEF12345?feature=share"))
+        assertEquals("xyz12345678", yt.extractVideoId("https://www.youtube.com/live/xyz12345678"))
     }
 
     @Test

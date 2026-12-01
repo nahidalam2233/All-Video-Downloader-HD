@@ -12,10 +12,15 @@
 #   public *;
 #}
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Preserve line numbers for clean crash stack traces
+-keepattributes SourceFile,LineNumberTable
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Preserve domain model enums used with valueOf() in Room entities
+-keepclassmembers enum com.example.model.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+
+# Preserve Room entities and DAOs
+-keep class com.example.data.local.** { *; }
+

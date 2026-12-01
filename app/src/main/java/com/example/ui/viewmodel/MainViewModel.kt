@@ -75,6 +75,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _events = MutableSharedFlow<String>()
     val events: SharedFlow<String> = _events.asSharedFlow()
 
+    private val _activePlayer = MutableStateFlow<Pair<DownloadTask, Uri>?>(null)
+    val activePlayer: StateFlow<Pair<DownloadTask, Uri>?> = _activePlayer.asStateFlow()
+
     val completedTasks: StateFlow<List<DownloadTask>> = combine(
         tasks,
         _libraryFilter
@@ -209,12 +212,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openMedia(context: Context, task: DownloadTask) {
-        val uri = resolvePlayableUri(context, task) ?: run {
+        val uri = resolveInternalPlayerUri(context, task) ?: run {
+            viewModelScope.launch { _events.emit("File not found on device") }
+            return
+        }
+        _activePlayer.value = task to uri
+    }
+
+    fun dismissPlayer() {
+        _activePlayer.value = null
+    }
+
+    fun openMediaExternal(context: Context, task: DownloadTask) {
+        val uri = resolveShareableUri(context, task) ?: run {
             viewModelScope.launch { _events.emit("File not found on device") }
             return
         }
         val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, task.mimeType.ifBlank { "video/*" })
+            setDataAndType(uri, task.mimeType.ifBlank { if (task.isAudio) "audio/*" else "video/*" })
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
@@ -224,12 +239,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun shareMedia(context: Context, task: DownloadTask) {
-        val uri = resolvePlayableUri(context, task) ?: run {
+        val uri = resolveShareableUri(context, task) ?: run {
             viewModelScope.launch { _events.emit("File not available to share") }
             return
         }
         val intent = Intent(Intent.ACTION_SEND).apply {
-            type = task.mimeType.ifBlank { "video/*" }
+            type = task.mimeType.ifBlank { if (task.isAudio) "audio/*" else "video/*" }
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_SUBJECT, task.title)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -240,13 +255,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         runCatching { context.startActivity(chooser) }
     }
 
-    private fun resolvePlayableUri(context: Context, task: DownloadTask): Uri? {
-        val localFile = task.localFilePath?.let { File(it) }?.takeIf { it.exists() }
+    private fun resolveInternalPlayerUri(context: Context, task: DownloadTask): Uri? {
+        val localFile = task.localFilePath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
         if (localFile != null) {
-            return runCatching {
+            val providerUri = runCatching {
                 FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", localFile)
             }.getOrNull()
+            return providerUri ?: Uri.fromFile(localFile)
         }
-        return task.mediaUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
+        return task.mediaUri?.let { raw ->
+            runCatching {
+                val parsed = Uri.parse(raw)
+                context.contentResolver.openFileDescriptor(parsed, "r")?.use { }
+                parsed
+            }.getOrNull()
+        }
+    }
+
+    private fun resolveShareableUri(context: Context, task: DownloadTask): Uri? {
+        val localFile = task.localFilePath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+        if (localFile != null) {
+            val providerUri = runCatching {
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", localFile)
+            }.getOrNull()
+            if (providerUri != null) return providerUri
+        }
+        return task.mediaUri?.let { raw ->
+            runCatching {
+                val parsed = Uri.parse(raw)
+                context.contentResolver.openFileDescriptor(parsed, "r")?.use { }
+                parsed
+            }.getOrNull()
+        }
     }
 }

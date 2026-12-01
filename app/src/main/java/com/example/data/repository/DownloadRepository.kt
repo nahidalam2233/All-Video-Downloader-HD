@@ -2,10 +2,10 @@ package com.example.data.repository
 
 import android.app.Application
 import android.net.Network
+import com.example.data.download.AvMuxer
 import com.example.data.download.HlsDownloader
 import com.example.data.download.MediaStoreSaver
 import com.example.data.download.SegmentedDownloader
-import com.example.data.download.YoutubeDlExtractor
 import com.example.data.local.AppDatabase
 import com.example.data.local.DownloadEntity
 import com.example.data.network.ExtractedMedia
@@ -53,7 +53,6 @@ class DownloadRepository(private val app: Application) {
     init {
         scope.launch {
             dao.pauseInterruptedDownloads()
-            YoutubeDlExtractor.ensureInitialized(app)
         }
     }
 
@@ -123,24 +122,7 @@ class DownloadRepository(private val app: Application) {
         val job = scope.launch {
             dao.upsert(DownloadEntity.fromDomain(initialTask))
             try {
-                val url = initialTask.url
-                val useDirectOrBdixEngine =
-                    extractor.isDirectMediaUrl(url) ||
-                        extractor.isBdixCandidate(url) ||
-                        bdixMode ||
-                        url.contains(".m3u8", ignoreCase = true)
-
-                if (!useDirectOrBdixEngine) {
-                    // Use yt-dlp + FFmpeg for YouTube/Facebook/TikTok/etc., with MediaExtractor fallback
-                    val ytdlResult = runCatching {
-                        runYoutubeDlTask(initialTask, options, mergeThreads, speedLimitMbPerSec)
-                    }
-                    if (ytdlResult.isSuccess) return@launch
-                    val ytdlFailure = ytdlResult.exceptionOrNull()
-                    if (ytdlFailure is CancellationException) throw ytdlFailure
-                }
-
-                val extractedList = extractor.extract(url, options, bdixMode)
+                val extractedList = extractor.extract(initialTask.url, options, bdixMode)
                 if (extractedList.isEmpty()) error("No downloadable media found")
 
                 val first = extractedList.first()
@@ -209,88 +191,6 @@ class DownloadRepository(private val app: Application) {
         activeJobs[initialTask.id] = job
     }
 
-    private suspend fun runYoutubeDlTask(
-        initialTask: DownloadTask,
-        options: DownloadOptions,
-        connections: Int,
-        speedLimitMbPerSec: Int
-    ) {
-        var current = initialTask.copy(
-            status = DownloadStatus.DOWNLOADING,
-            activeThreads = connections
-        )
-        dao.upsert(DownloadEntity.fromDomain(current))
-
-        var lastDbWrite = 0L
-        val stagedOutput = YoutubeDlExtractor.download(
-            app = app,
-            url = initialTask.url,
-            stagingDir = MediaStoreSaver.getStagingDir(app),
-            options = options,
-            processId = initialTask.id,
-            speedLimitMbPerSec = speedLimitMbPerSec,
-            connections = connections,
-            onProgress = { progressPercent, etaSeconds, _ ->
-                val now = System.currentTimeMillis()
-                val frac = (progressPercent / 100f).coerceIn(0f, 1f)
-                if (now - lastDbWrite >= 350L || progressPercent >= 100f) {
-                    lastDbWrite = now
-                    current = current.copy(
-                        status = DownloadStatus.DOWNLOADING,
-                        progress = frac,
-                        etaSeconds = etaSeconds
-                    )
-                    scope.launch { dao.upsert(DownloadEntity.fromDomain(current)) }
-                    DownloadNotificationService.updateProgress(
-                        context = app,
-                        title = current.title,
-                        statusText = "${(frac * 100).toInt()}% • ETA ${etaSeconds.coerceAtLeast(0)}s",
-                        progressPercent = (frac * 100).toInt()
-                    )
-                }
-            }
-        )
-
-        val mime = if (options.quality.isAudioOnly || stagedOutput.extension.equals("mp3", true)) {
-            "audio/mpeg"
-        } else {
-            "video/mp4"
-        }
-
-        val saved = MediaStoreSaver.saveToDeviceDownloads(
-            context = app,
-            stagedFile = stagedOutput,
-            displayName = stagedOutput.name,
-            mimeType = mime
-        )
-
-        val thumbPath = if (current.thumbnailRequested && mime.startsWith("video/")) {
-            MediaStoreSaver.extractLocalVideoThumbnail(app, saved.localFilePath, current.id)
-        } else null
-
-        val finalSize = File(saved.localFilePath).length().takeIf { it > 0L } ?: 0L
-        val completed = current.copy(
-            title = stagedOutput.name,
-            mimeType = mime,
-            status = DownloadStatus.COMPLETED,
-            progress = 1f,
-            downloadedBytes = finalSize,
-            totalBytes = finalSize,
-            speedBytesPerSec = 0L,
-            etaSeconds = -1L,
-            localFilePath = saved.localFilePath,
-            mediaUri = saved.mediaUri,
-            thumbnailPath = thumbPath,
-            errorMessage = null
-        )
-        dao.upsert(DownloadEntity.fromDomain(completed))
-        DownloadNotificationService.notifyCompleted(
-            context = app,
-            title = completed.title,
-            sizeText = DownloadTask.formatSize(finalSize)
-        )
-    }
-
     private suspend fun runDownloadForItem(
         task: DownloadTask,
         media: ExtractedMedia,
@@ -308,7 +208,8 @@ class DownloadRepository(private val app: Application) {
             else -> listOf(null)
         }
 
-        val stagedFile = File(MediaStoreSaver.getStagingDir(app), "${task.id}_${task.title}")
+        val stagedDir = MediaStoreSaver.getStagingDir(app)
+        val stagedFile = File(stagedDir, "${task.id}_${task.title}")
         var lastDbWrite = 0L
 
         if (media.isHls) {
@@ -317,7 +218,8 @@ class DownloadRepository(private val app: Application) {
                 networkManager = networkManager,
                 networks = networks,
                 bdixMode = bdixMode,
-                parallelWorkers = if (networkMerge) mergeThreads else 2
+                parallelWorkers = if (networkMerge) mergeThreads else 2,
+                headers = media.headers
             )
             hls.download(
                 taskId = task.id,
@@ -348,17 +250,122 @@ class DownloadRepository(private val app: Application) {
                     scope.launch { dao.upsert(DownloadEntity.fromDomain(current)) }
                 }
             )
-        } else {
+        } else if (media.secondaryAudioUrl != null) {
+            val videoPart = File(stagedDir, "${task.id}_video.part.mp4")
+            val audioPart = File(stagedDir, "${task.id}_audio.part.m4a")
+            val videoExpected = if (media.totalBytes > 0L && media.secondaryAudioBytes > 0L) {
+                (media.totalBytes - media.secondaryAudioBytes).coerceAtLeast(-1L)
+            } else -1L
+            val audioExpected = media.secondaryAudioBytes
+            val combinedTotal = media.totalBytes
+
             val segmented = SegmentedDownloader(
                 networkManager = networkManager,
                 networks = networks,
                 bdixMode = bdixMode,
                 threadsPerNetwork = if (networkMerge || bdixMode) mergeThreads else 2,
-                speedLimitBytesPerSec = speedLimitMbPerSec * 1_048_576L
+                speedLimitBytesPerSec = speedLimitMbPerSec * 1_048_576L,
+                headers = media.headers
+            )
+
+            var videoDoneBytes = 0L
+            segmented.download(
+                url = media.mediaUrl,
+                outputFile = videoPart,
+                totalBytes = videoExpected,
+                acceptRanges = media.acceptRanges,
+                onProgress = { downloaded, total, speedBps, workers ->
+                    videoDoneBytes = downloaded
+                    val now = System.currentTimeMillis()
+                    val denom = if (combinedTotal > 0L) combinedTotal else if (total > 0L) total else -1L
+                    val frac = if (denom > 0L) (downloaded.toFloat() / denom.toFloat()).coerceIn(0f, 0.92f) else 0f
+                    val eta = if (denom > downloaded && speedBps > 0L) (denom - downloaded) / speedBps else -1L
+                    if (now - lastDbWrite >= 350L) {
+                        lastDbWrite = now
+                        current = current.copy(
+                            status = DownloadStatus.DOWNLOADING,
+                            progress = frac,
+                            downloadedBytes = downloaded,
+                            totalBytes = denom,
+                            speedBytesPerSec = speedBps,
+                            etaSeconds = eta,
+                            activeThreads = workers
+                        )
+                        scope.launch { dao.upsert(DownloadEntity.fromDomain(current)) }
+                        DownloadNotificationService.updateProgress(
+                            context = app,
+                            title = current.title,
+                            statusText = "${(frac * 100).toInt()}% ${current.speed}",
+                            progressPercent = if (denom > 0L) (frac * 100).toInt() else -1
+                        )
+                    }
+                }
+            )
+
+            segmented.download(
+                url = media.secondaryAudioUrl,
+                outputFile = audioPart,
+                totalBytes = audioExpected,
+                acceptRanges = media.acceptRanges,
+                onProgress = { downloaded, total, speedBps, workers ->
+                    val now = System.currentTimeMillis()
+                    val totalDownloaded = videoDoneBytes + downloaded
+                    val denom = if (combinedTotal > 0L) combinedTotal
+                    else if (total > 0L) videoDoneBytes + total else -1L
+                    val frac = if (denom > 0L) (totalDownloaded.toFloat() / denom.toFloat()).coerceIn(0f, 0.98f) else 0.95f
+                    if (now - lastDbWrite >= 350L) {
+                        lastDbWrite = now
+                        current = current.copy(
+                            status = DownloadStatus.DOWNLOADING,
+                            progress = frac,
+                            downloadedBytes = totalDownloaded,
+                            totalBytes = denom,
+                            speedBytesPerSec = speedBps,
+                            etaSeconds = if (denom > totalDownloaded && speedBps > 0L) (denom - totalDownloaded) / speedBps else -1L,
+                            activeThreads = workers
+                        )
+                        scope.launch { dao.upsert(DownloadEntity.fromDomain(current)) }
+                        DownloadNotificationService.updateProgress(
+                            context = app,
+                            title = current.title,
+                            statusText = "${(frac * 100).toInt()}% ${current.speed}",
+                            progressPercent = (frac * 100).toInt()
+                        )
+                    }
+                }
+            )
+
+            current = current.copy(status = DownloadStatus.MERGING, speedBytesPerSec = 0L, progress = 0.98f)
+            dao.upsert(DownloadEntity.fromDomain(current))
+            DownloadNotificationService.updateProgress(
+                context = app,
+                title = current.title,
+                statusText = "Merging audio & video…",
+                progressPercent = 99
+            )
+            try {
+                AvMuxer.mux(videoPart, audioPart, stagedFile)
+            } finally {
+                runCatching { videoPart.delete() }
+                runCatching { audioPart.delete() }
+            }
+        } else {
+            val downloadTarget = if (media.extractAudioOnly) {
+                File(stagedDir, "${task.id}_raw.part.mp4")
+            } else {
+                stagedFile
+            }
+            val segmented = SegmentedDownloader(
+                networkManager = networkManager,
+                networks = networks,
+                bdixMode = bdixMode,
+                threadsPerNetwork = if (networkMerge || bdixMode) mergeThreads else 2,
+                speedLimitBytesPerSec = speedLimitMbPerSec * 1_048_576L,
+                headers = media.headers
             )
             segmented.download(
                 url = media.mediaUrl,
-                outputFile = stagedFile,
+                outputFile = downloadTarget,
                 totalBytes = media.totalBytes,
                 acceptRanges = media.acceptRanges,
                 onProgress = { downloaded, total, speedBps, workers ->
@@ -369,7 +376,7 @@ class DownloadRepository(private val app: Application) {
                         lastDbWrite = now
                         current = current.copy(
                             status = DownloadStatus.DOWNLOADING,
-                            progress = frac,
+                            progress = if (media.extractAudioOnly) frac * 0.94f else frac,
                             downloadedBytes = downloaded,
                             totalBytes = total,
                             speedBytesPerSec = speedBps,
@@ -386,6 +393,21 @@ class DownloadRepository(private val app: Application) {
                     }
                 }
             )
+            if (media.extractAudioOnly) {
+                current = current.copy(status = DownloadStatus.MERGING, speedBytesPerSec = 0L, progress = 0.96f)
+                dao.upsert(DownloadEntity.fromDomain(current))
+                DownloadNotificationService.updateProgress(
+                    context = app,
+                    title = current.title,
+                    statusText = "Extracting audio…",
+                    progressPercent = 98
+                )
+                try {
+                    AvMuxer.extractAudioToM4a(downloadTarget, stagedFile)
+                } finally {
+                    runCatching { downloadTarget.delete() }
+                }
+            }
         }
 
         val saved = MediaStoreSaver.saveToDeviceDownloads(
@@ -397,7 +419,7 @@ class DownloadRepository(private val app: Application) {
 
         var thumbPath: String? = null
         if (current.thumbnailRequested) {
-            thumbPath = media.thumbnailUrl?.let { downloadSidecarThumbnail(it, current.id, bdixMode) }
+            thumbPath = media.thumbnailUrl?.let { downloadSidecarThumbnail(it, current.id, bdixMode, media.headers) }
                 ?: if (current.mimeType.startsWith("video/")) {
                     MediaStoreSaver.extractLocalVideoThumbnail(app, saved.localFilePath, current.id)
                 } else null
@@ -405,7 +427,7 @@ class DownloadRepository(private val app: Application) {
 
         var subPath: String? = null
         if (current.subtitlesRequested && media.subtitleUrl != null) {
-            subPath = downloadSidecarSubtitle(media.subtitleUrl, current.title, bdixMode)
+            subPath = downloadSidecarSubtitle(media.subtitleUrl, current.title, bdixMode, media.headers)
         }
 
         val finalSize = File(saved.localFilePath).length().takeIf { it > 0L } ?: current.downloadedBytes
@@ -413,7 +435,7 @@ class DownloadRepository(private val app: Application) {
             status = DownloadStatus.COMPLETED,
             progress = 1f,
             downloadedBytes = finalSize,
-            totalBytes = if (current.totalBytes > 0L) current.totalBytes else finalSize,
+            totalBytes = finalSize,
             speedBytesPerSec = 0L,
             etaSeconds = -1L,
             localFilePath = saved.localFilePath,
@@ -430,10 +452,18 @@ class DownloadRepository(private val app: Application) {
         )
     }
 
-    private fun downloadSidecarThumbnail(url: String, taskId: String, bdixMode: Boolean): String? {
+    private fun downloadSidecarThumbnail(
+        url: String,
+        taskId: String,
+        bdixMode: Boolean,
+        headers: Map<String, String> = emptyMap()
+    ): String? {
         return runCatching {
             val client = networkManager.buildClient(null, bdixMode)
-            val req = Request.Builder().url(url).build()
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", headers["User-Agent"] ?: MediaExtractor.DEFAULT_BROWSER_UA)
+                .build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val bytes = resp.body?.bytes() ?: return null
@@ -444,10 +474,18 @@ class DownloadRepository(private val app: Application) {
         }.getOrNull()
     }
 
-    private fun downloadSidecarSubtitle(url: String, videoTitle: String, bdixMode: Boolean): String? {
+    private fun downloadSidecarSubtitle(
+        url: String,
+        videoTitle: String,
+        bdixMode: Boolean,
+        headers: Map<String, String> = emptyMap()
+    ): String? {
         return runCatching {
             val client = networkManager.buildClient(null, bdixMode)
-            val req = Request.Builder().url(url).build()
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", headers["User-Agent"] ?: MediaExtractor.DEFAULT_BROWSER_UA)
+                .build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val bytes = resp.body?.bytes() ?: return null
@@ -462,7 +500,6 @@ class DownloadRepository(private val app: Application) {
 
     fun pause(id: String) {
         pausedIds.add(id)
-        YoutubeDlExtractor.destroy(id)
         activeJobs[id]?.cancel()
     }
 
@@ -474,7 +511,6 @@ class DownloadRepository(private val app: Application) {
 
     fun cancel(id: String) {
         pausedIds.remove(id)
-        YoutubeDlExtractor.destroy(id)
         activeJobs[id]?.cancel()
         scope.launch {
             val existing = dao.getById(id)?.toDomain()
@@ -518,7 +554,6 @@ class DownloadRepository(private val app: Application) {
     }
 
     fun delete(id: String) {
-        YoutubeDlExtractor.destroy(id)
         activeJobs[id]?.cancel()
         scope.launch {
             val existing = dao.getById(id)?.toDomain()
