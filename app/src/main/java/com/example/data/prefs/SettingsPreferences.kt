@@ -18,7 +18,9 @@ data class UserPreferencesState(
     val bdixMode: Boolean = false,
     val networkMerge: Boolean = false,
     val mergeThreads: Int = 4,
-    val speedLimitMbPerSec: Int = 0 // 0 = Unlimited
+    val speedLimitMbPerSec: Int = 0, // 0 = Unlimited
+    val updateSource: String = "",
+    val autoCheckUpdates: Boolean = true
 )
 
 class SettingsPreferences(private val context: Context) {
@@ -31,6 +33,8 @@ class SettingsPreferences(private val context: Context) {
         val NETWORK_MERGE = booleanPreferencesKey("network_merge")
         val MERGE_THREADS = intPreferencesKey("merge_threads")
         val SPEED_LIMIT_MB = intPreferencesKey("speed_limit_mb")
+        val UPDATE_SOURCE = stringPreferencesKey("update_source")
+        val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
     }
 
     val state: Flow<UserPreferencesState> = context.dataStore.data.map { prefs ->
@@ -47,7 +51,9 @@ class SettingsPreferences(private val context: Context) {
             bdixMode = prefs[Keys.BDIX_MODE] ?: false,
             networkMerge = prefs[Keys.NETWORK_MERGE] ?: false,
             mergeThreads = (prefs[Keys.MERGE_THREADS] ?: 4).coerceIn(2, 8),
-            speedLimitMbPerSec = (prefs[Keys.SPEED_LIMIT_MB] ?: 0).coerceIn(0, 50)
+            speedLimitMbPerSec = (prefs[Keys.SPEED_LIMIT_MB] ?: 0).coerceIn(0, 50),
+            updateSource = prefs[Keys.UPDATE_SOURCE] ?: "",
+            autoCheckUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: true
         )
     }
 
@@ -74,5 +80,13 @@ class SettingsPreferences(private val context: Context) {
 
     suspend fun setSpeedLimitMbPerSec(limitMb: Int) {
         context.dataStore.edit { it[Keys.SPEED_LIMIT_MB] = limitMb.coerceIn(0, 50) }
+    }
+
+    suspend fun setUpdateSource(source: String) {
+        context.dataStore.edit { it[Keys.UPDATE_SOURCE] = source.trim() }
+    }
+
+    suspend fun setAutoCheckUpdates(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUTO_CHECK_UPDATES] = enabled }
     }
 }

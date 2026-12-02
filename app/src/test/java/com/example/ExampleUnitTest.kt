@@ -2,6 +2,7 @@ package com.example
 
 import com.example.data.network.YouTubeExtractor
 import com.example.data.repository.DownloadRepository
+import com.example.data.update.InAppUpdateManager
 import com.example.model.DownloadTask
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -47,5 +48,13 @@ class ExampleUnitTest {
         assertEquals("500 KB/s", DownloadTask.formatSpeed(500 * 1024))
         assertEquals("2.50 MB/s", DownloadTask.formatSpeed((2.5 * 1024 * 1024).toLong()))
         assertEquals("1.50 GB", DownloadTask.formatSize((1.5 * 1024 * 1024 * 1024).toLong()))
+    }
+
+    @Test
+    fun `in app update manager compares semantic versions accurately`() {
+        assertTrue(InAppUpdateManager.compareVersions("1.1.0", "1.0") > 0)
+        assertTrue(InAppUpdateManager.compareVersions("2.0", "1.9.9") > 0)
+        assertEquals(0, InAppUpdateManager.compareVersions("1.0.0", "1.0"))
+        assertTrue(InAppUpdateManager.compareVersions("1.0", "1.2") < 0)
     }
 }

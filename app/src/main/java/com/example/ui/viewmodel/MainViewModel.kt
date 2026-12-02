@@ -10,6 +10,8 @@ import androidx.lifecycle.viewModelScope
 import com.example.AvdApplication
 import com.example.data.network.NetworkSummary
 import com.example.data.repository.DownloadRepository
+import com.example.data.update.InAppUpdateManager
+import com.example.data.update.UpdateCheckState
 import com.example.model.DownloadOptions
 import com.example.model.DownloadStatus
 import com.example.model.DownloadTask
@@ -28,6 +30,7 @@ import java.io.File
 
 enum class AppDestination(val label: String) {
     DOWNLOADER("Downloader"),
+    BROWSER("Browser"),
     LIBRARY("Library")
 }
 
@@ -75,8 +78,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _events = MutableSharedFlow<String>()
     val events: SharedFlow<String> = _events.asSharedFlow()
 
+    private val updateManager = InAppUpdateManager()
+    private var autoCheckTriggered = false
+
     private val _activePlayer = MutableStateFlow<Pair<DownloadTask, Uri>?>(null)
     val activePlayer: StateFlow<Pair<DownloadTask, Uri>?> = _activePlayer.asStateFlow()
+
+    private val _browserUrl = MutableStateFlow("")
+    val browserUrl: StateFlow<String> = _browserUrl.asStateFlow()
+
+    private val _updateSource = MutableStateFlow("")
+    val updateSource: StateFlow<String> = _updateSource.asStateFlow()
+
+    private val _autoCheckUpdates = MutableStateFlow(true)
+    val autoCheckUpdates: StateFlow<Boolean> = _autoCheckUpdates.asStateFlow()
+
+    private val _updateState = MutableStateFlow<UpdateCheckState>(UpdateCheckState.Idle)
+    val updateState: StateFlow<UpdateCheckState> = _updateState.asStateFlow()
+
+    private val _showUpdateDialog = MutableStateFlow(false)
+    val showUpdateDialog: StateFlow<Boolean> = _showUpdateDialog.asStateFlow()
 
     val completedTasks: StateFlow<List<DownloadTask>> = combine(
         tasks,
@@ -112,12 +133,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _merge.value = pref.networkMerge
                 _mergeThreads.value = pref.mergeThreads
                 _speedLimitMb.value = pref.speedLimitMbPerSec
+                _updateSource.value = pref.updateSource
+                _autoCheckUpdates.value = pref.autoCheckUpdates
+                if (!autoCheckTriggered) {
+                    autoCheckTriggered = true
+                    if (pref.autoCheckUpdates && pref.updateSource.isNotBlank()) {
+                        checkForUpdates(pref.updateSource, notifyIfAvailable = true)
+                    }
+                }
             }
         }
     }
 
     fun selectDestination(dest: AppDestination) {
         _destination.value = dest
+    }
+
+    fun setBrowserUrl(url: String) {
+        _browserUrl.value = url
     }
 
     fun selectLibraryFilter(filter: LibraryFilter) {
@@ -189,6 +222,91 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _events.emit("Download started$suffix")
             }
         }
+    }
+
+    fun addFromBrowser(
+        url: String,
+        suggestedTitle: String?,
+        referer: String?,
+        userAgent: String?,
+        cookie: String?
+    ) {
+        val started = repository.enqueueFromBrowser(
+            url = url,
+            suggestedTitle = suggestedTitle,
+            referer = referer,
+            userAgent = userAgent,
+            cookie = cookie,
+            options = _options.value,
+            bdixMode = _bdix.value,
+            networkMerge = _merge.value,
+            mergeThreads = _mergeThreads.value,
+            speedLimitMbPerSec = _speedLimitMb.value
+        )
+        viewModelScope.launch {
+            if (started) {
+                _events.emit("Browser download started in app")
+            } else {
+                _events.emit("Unsupported download link")
+            }
+        }
+    }
+
+    fun openUpdateDialog() {
+        _showUpdateDialog.value = true
+        if (_updateState.value is UpdateCheckState.Idle) {
+            checkForUpdates(_updateSource.value, notifyIfAvailable = false)
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        _showUpdateDialog.value = false
+    }
+
+    fun toggleAutoCheckUpdates() {
+        val next = !_autoCheckUpdates.value
+        _autoCheckUpdates.value = next
+        viewModelScope.launch { repository.setAutoCheckUpdates(next) }
+    }
+
+    fun saveAndCheckUpdates(source: String) {
+        val clean = source.trim()
+        _updateSource.value = clean
+        viewModelScope.launch { repository.setUpdateSource(clean) }
+        checkForUpdates(clean, notifyIfAvailable = false)
+    }
+
+    private fun checkForUpdates(source: String, notifyIfAvailable: Boolean) {
+        viewModelScope.launch {
+            _updateState.value = UpdateCheckState.Checking
+            val result = updateManager.checkForUpdate(source)
+            _updateState.value = result
+            if (notifyIfAvailable && result is UpdateCheckState.Available) {
+                _events.emit("Update available: v${result.info.latestVersion}")
+            }
+        }
+    }
+
+    fun openExternalUrl(context: Context, url: String) {
+        val clean = url.trim()
+        if (!clean.startsWith("http://", true) && !clean.startsWith("https://", true)) {
+            viewModelScope.launch { _events.emit("Invalid update URL") }
+            return
+        }
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(clean)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }.onFailure {
+            viewModelScope.launch { _events.emit("No browser installed to open link") }
+        }
+    }
+
+    fun openApkPure(context: Context) {
+        openExternalUrl(context, InAppUpdateManager.defaultStoreUrl())
+    }
+
+    fun openPlayStore(context: Context) {
+        openExternalUrl(context, InAppUpdateManager.playStoreUrl())
     }
 
     fun pause(id: String) = repository.pause(id)

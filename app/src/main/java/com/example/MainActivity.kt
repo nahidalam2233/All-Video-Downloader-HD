@@ -33,9 +33,12 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -64,13 +67,24 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.update.UpdateCheckState
 import com.example.ui.components.InAppMediaPlayerDialog
+import com.example.ui.components.InAppUpdateDialog
 import com.example.ui.components.NetworkSettingsSheet
+import com.example.ui.screens.BrowserScreen
 import com.example.ui.screens.DownloaderScreen
 import com.example.ui.screens.LibraryScreen
 import com.example.ui.theme.AllVideoDownloaderTheme
 import com.example.ui.viewmodel.AppDestination
 import com.example.ui.viewmodel.MainViewModel
+
+private data class PendingBrowserDownload(
+    val url: String,
+    val suggestedTitle: String?,
+    val referer: String?,
+    val userAgent: String?,
+    val cookie: String?
+)
 
 class MainActivity : ComponentActivity() {
     private val vm: MainViewModel by viewModels()
@@ -127,11 +141,17 @@ fun AllVideoDownloaderApp(
     val libraryFilter by vm.libraryFilter.collectAsStateWithLifecycle()
     val totalSpeedBps by vm.totalActiveSpeedBps.collectAsStateWithLifecycle()
     val activePlayer by vm.activePlayer.collectAsStateWithLifecycle()
+    val browserUrl by vm.browserUrl.collectAsStateWithLifecycle()
+    val updateSource by vm.updateSource.collectAsStateWithLifecycle()
+    val autoCheckUpdates by vm.autoCheckUpdates.collectAsStateWithLifecycle()
+    val updateState by vm.updateState.collectAsStateWithLifecycle()
+    val showUpdateDialog by vm.showUpdateDialog.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var pendingDownloadInput by remember { mutableStateOf<String?>(null) }
+    var pendingBrowserDownload by remember { mutableStateOf<PendingBrowserDownload?>(null) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -139,6 +159,10 @@ fun AllVideoDownloaderApp(
         pendingDownloadInput?.let { text ->
             vm.add(text)
             pendingDownloadInput = null
+        }
+        pendingBrowserDownload?.let { req ->
+            vm.addFromBrowser(req.url, req.suggestedTitle, req.referer, req.userAgent, req.cookie)
+            pendingBrowserDownload = null
         }
     }
 
@@ -154,6 +178,24 @@ fun AllVideoDownloaderApp(
         }
     }
 
+    val startBrowserDownloadWithPermission: (
+        url: String,
+        suggestedTitle: String?,
+        referer: String?,
+        userAgent: String?,
+        cookie: String?
+    ) -> Unit = { url, title, referer, ua, cookie ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingBrowserDownload = PendingBrowserDownload(url, title, referer, ua, cookie)
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            vm.addFromBrowser(url, title, referer, ua, cookie)
+        }
+    }
+
     val activeDownloadCount = remember(tasks) { tasks.count { it.status.isActive } }
 
     LaunchedEffect(Unit) {
@@ -162,7 +204,7 @@ fun AllVideoDownloaderApp(
         }
     }
 
-    if (destination == AppDestination.LIBRARY) {
+    if (destination == AppDestination.LIBRARY || (destination == AppDestination.BROWSER && browserUrl.isBlank())) {
         BackHandler {
             vm.selectDestination(AppDestination.DOWNLOADER)
         }
@@ -206,6 +248,24 @@ fun AllVideoDownloaderApp(
                         containerColor = MaterialTheme.colorScheme.background
                     ),
                     actions = {
+                        IconButton(
+                            onClick = vm::openUpdateDialog,
+                            modifier = Modifier.testTag("in_app_update_button")
+                        ) {
+                            if (updateState is UpdateCheckState.Available) {
+                                BadgedBox(badge = { Badge() }) {
+                                    Icon(
+                                        imageVector = Icons.Default.SystemUpdate,
+                                        contentDescription = "App Update Available"
+                                    )
+                                }
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.SystemUpdate,
+                                    contentDescription = "Check for App Updates"
+                                )
+                            }
+                        }
                         IconButton(
                             onClick = { showSettingsSheet = true },
                             modifier = Modifier.testTag("network_settings_button")
@@ -296,6 +356,16 @@ fun AllVideoDownloaderApp(
                         modifier = Modifier.weight(1f)
                     )
 
+                    AppDestination.BROWSER -> BrowserScreen(
+                        currentUrl = browserUrl,
+                        options = options,
+                        onUrlChange = vm::setBrowserUrl,
+                        onSelectQuality = vm::setQuality,
+                        onInterceptDownload = startBrowserDownloadWithPermission,
+                        onExtractPageMedia = { pageUrl -> startDownloadWithPermission(pageUrl) },
+                        modifier = Modifier.weight(1f)
+                    )
+
                     AppDestination.LIBRARY -> LibraryScreen(
                         completedTasks = completedTasks,
                         selectedFilter = libraryFilter,
@@ -323,7 +393,22 @@ fun AllVideoDownloaderApp(
             onChangeSpeedLimit = vm::setSpeedLimitMb,
             onRefreshNetwork = vm::refreshNetwork,
             onClearFinished = vm::clearFinished,
+            onOpenUpdateDialog = vm::openUpdateDialog,
             onDismiss = { showSettingsSheet = false }
+        )
+    }
+
+    if (showUpdateDialog) {
+        InAppUpdateDialog(
+            updateState = updateState,
+            updateSource = updateSource,
+            autoCheckUpdates = autoCheckUpdates,
+            onToggleAutoCheck = vm::toggleAutoCheckUpdates,
+            onSaveAndCheck = vm::saveAndCheckUpdates,
+            onOpenUrl = { url -> vm.openExternalUrl(context, url) },
+            onOpenApkPure = { vm.openApkPure(context) },
+            onOpenPlayStore = { vm.openPlayStore(context) },
+            onDismiss = vm::dismissUpdateDialog
         )
     }
 
@@ -346,10 +431,12 @@ private fun DestinationIcon(
 ) {
     val icon = when (dest) {
         AppDestination.DOWNLOADER -> if (selected) Icons.Default.Download else Icons.Outlined.Download
+        AppDestination.BROWSER -> if (selected) Icons.Default.Public else Icons.Outlined.Public
         AppDestination.LIBRARY -> if (selected) Icons.Default.Folder else Icons.Outlined.Folder
     }
     val badgeCount = when (dest) {
         AppDestination.DOWNLOADER -> activeCount
+        AppDestination.BROWSER -> 0
         AppDestination.LIBRARY -> completedCount
     }
     if (badgeCount > 0) {

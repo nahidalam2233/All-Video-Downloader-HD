@@ -15,6 +15,7 @@ import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Lan
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -31,6 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
 import com.example.data.network.NetworkSummary
 import kotlin.math.roundToInt
 
@@ -48,6 +50,7 @@ fun NetworkSettingsSheet(
     onChangeSpeedLimit: (Int) -> Unit,
     onRefreshNetwork: () -> Unit,
     onClearFinished: () -> Unit,
+    onOpenUpdateDialog: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss) {
@@ -187,6 +190,20 @@ fun NetworkSettingsSheet(
                     steps = 19,
                     modifier = Modifier.testTag("speed_limit_slider")
                 )
+            }
+
+            OutlinedButton(
+                onClick = {
+                    onDismiss()
+                    onOpenUpdateDialog()
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("sheet_app_updates_button")
+            ) {
+                Icon(Icons.Default.SystemUpdate, contentDescription = null)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("App Updates (v${BuildConfig.VERSION_NAME})")
             }
 
             OutlinedButton(

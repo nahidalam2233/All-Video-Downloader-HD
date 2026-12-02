@@ -58,7 +58,8 @@ class MediaExtractor(private val networkManager: NetworkManager) {
     suspend fun extract(
         inputUrl: String,
         options: DownloadOptions,
-        bdixMode: Boolean
+        bdixMode: Boolean,
+        extraHeaders: Map<String, String> = emptyMap()
     ): List<ExtractedMedia> {
         val url = normalizeUrl(inputUrl)
         val client = networkManager.buildClient(
@@ -70,15 +71,17 @@ class MediaExtractor(private val networkManager: NetworkManager) {
             return youtubeExtractor.extract(client, url, options, ::resolveHls)
         }
 
+        val mergedHeaders = defaultHeaders(extraHeaders["Referer"] ?: url) + extraHeaders
+
         if (hlsRegex.containsMatchIn(url)) {
-            return listOf(resolveHls(client, url, url, options))
+            return listOf(resolveHls(client, url, url, options, headers = mergedHeaders))
         }
 
-        val headProbe = runCatching { probeHeadOnly(client, url) }.getOrNull()
+        val headProbe = runCatching { probeHeadOnly(client, url, mergedHeaders) }.getOrNull()
         val ct = headProbe?.contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
 
         if (ct.contains("mpegurl") || ct.contains("x-mpegurl")) {
-            return listOf(resolveHls(client, url, headProbe?.finalUrl ?: url, options))
+            return listOf(resolveHls(client, url, headProbe?.finalUrl ?: url, options, headers = mergedHeaders))
         }
 
         val isHtmlResponse = ct.startsWith("text/html") || ct.startsWith("application/xhtml")
@@ -106,13 +109,13 @@ class MediaExtractor(private val networkManager: NetworkManager) {
                     mimeType = mime,
                     totalBytes = headProbe.contentLength,
                     acceptRanges = headProbe.acceptRanges,
-                    headers = defaultHeaders(url)
+                    headers = mergedHeaders
                 )
             )
         }
 
         if (isDirectMediaUrl(url) && !isHtmlResponse) {
-            return listOf(probeDirectUrl(client, url, defaultHeaders(url)))
+            return listOf(probeDirectUrl(client, url, mergedHeaders))
         }
 
         // Otherwise fetch HTML page / BDIX directory index and extract verified media links

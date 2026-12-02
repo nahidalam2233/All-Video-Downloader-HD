@@ -61,8 +61,67 @@ class DownloadRepository(private val app: Application) {
     suspend fun setNetworkMerge(enabled: Boolean) = prefs.setNetworkMerge(enabled)
     suspend fun setMergeThreads(threads: Int) = prefs.setMergeThreads(threads)
     suspend fun setSpeedLimitMbPerSec(limitMb: Int) = prefs.setSpeedLimitMbPerSec(limitMb)
+    suspend fun setUpdateSource(source: String) = prefs.setUpdateSource(source)
+    suspend fun setAutoCheckUpdates(enabled: Boolean) = prefs.setAutoCheckUpdates(enabled)
 
     fun refreshNetwork() = networkManager.refreshSummary()
+
+    fun enqueueFromBrowser(
+        url: String,
+        suggestedTitle: String?,
+        referer: String?,
+        userAgent: String?,
+        cookie: String?,
+        options: DownloadOptions,
+        bdixMode: Boolean,
+        networkMerge: Boolean,
+        mergeThreads: Int,
+        speedLimitMbPerSec: Int = 0
+    ): Boolean {
+        val cleanUrl = url.trim()
+        if (!cleanUrl.startsWith("http://", true) && !cleanUrl.startsWith("https://", true)) return false
+
+        val headers = buildMap {
+            if (!userAgent.isNullOrBlank()) put("User-Agent", userAgent)
+            if (!referer.isNullOrBlank()) put("Referer", referer)
+            if (!cookie.isNullOrBlank()) put("Cookie", cookie)
+        }
+
+        val initialId = UUID.randomUUID().toString()
+        val bdixEffective = bdixMode || extractor.isBdixCandidate(cleanUrl)
+        val initialTitle = suggestedTitle?.takeIf { it.isNotBlank() }
+            ?: cleanUrl.substringAfterLast('/').substringBefore('?').ifBlank { cleanUrl }
+
+        DownloadNotificationService.updateProgress(
+            context = app,
+            title = initialTitle,
+            statusText = "Starting browser download…",
+            progressPercent = -1
+        )
+
+        val initialTask = DownloadTask(
+            id = initialId,
+            url = cleanUrl,
+            resolvedUrl = cleanUrl,
+            title = initialTitle,
+            quality = options.quality,
+            status = DownloadStatus.PROBING,
+            isBdix = bdixEffective,
+            isNetworkMerged = networkMerge,
+            subtitlesRequested = options.subtitles,
+            thumbnailRequested = options.embedThumb
+        )
+        launchExtractionAndDownload(
+            initialTask = initialTask,
+            options = options,
+            bdixMode = bdixEffective,
+            networkMerge = networkMerge,
+            mergeThreads = mergeThreads,
+            speedLimitMbPerSec = speedLimitMbPerSec,
+            extraHeaders = headers
+        )
+        return true
+    }
 
     fun enqueueBatch(
         rawInput: String,
@@ -117,12 +176,13 @@ class DownloadRepository(private val app: Application) {
         bdixMode: Boolean,
         networkMerge: Boolean,
         mergeThreads: Int,
-        speedLimitMbPerSec: Int
+        speedLimitMbPerSec: Int,
+        extraHeaders: Map<String, String> = emptyMap()
     ) {
         val job = scope.launch {
             dao.upsert(DownloadEntity.fromDomain(initialTask))
             try {
-                val extractedList = extractor.extract(initialTask.url, options, bdixMode)
+                val extractedList = extractor.extract(initialTask.url, options, bdixMode, extraHeaders)
                 if (extractedList.isEmpty()) error("No downloadable media found")
 
                 val first = extractedList.first()
