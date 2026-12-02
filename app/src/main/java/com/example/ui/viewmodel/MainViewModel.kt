@@ -16,6 +16,8 @@ import com.example.model.DownloadOptions
 import com.example.model.DownloadStatus
 import com.example.model.DownloadTask
 import com.example.model.Quality
+import com.example.service.UpdateCheckJobService
+import com.example.service.UpdateNotificationHelper
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -80,6 +82,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val updateManager = InAppUpdateManager()
     private var autoCheckTriggered = false
+    private var lastAutoCheckMs = 0L
+    private var lastNotifiedVersion = ""
 
     private val _activePlayer = MutableStateFlow<Pair<DownloadTask, Uri>?>(null)
     val activePlayer: StateFlow<Pair<DownloadTask, Uri>?> = _activePlayer.asStateFlow()
@@ -98,6 +102,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _showUpdateDialog = MutableStateFlow(false)
     val showUpdateDialog: StateFlow<Boolean> = _showUpdateDialog.asStateFlow()
+
+    private val _updateBannerDismissed = MutableStateFlow(false)
+    val updateBannerDismissed: StateFlow<Boolean> = _updateBannerDismissed.asStateFlow()
 
     val completedTasks: StateFlow<List<DownloadTask>> = combine(
         tasks,
@@ -135,9 +142,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _speedLimitMb.value = pref.speedLimitMbPerSec
                 _updateSource.value = pref.updateSource
                 _autoCheckUpdates.value = pref.autoCheckUpdates
+                lastNotifiedVersion = pref.lastNotifiedVersion
                 if (!autoCheckTriggered) {
                     autoCheckTriggered = true
-                    if (pref.autoCheckUpdates && pref.updateSource.isNotBlank()) {
+                    if (pref.autoCheckUpdates) {
+                        lastAutoCheckMs = System.currentTimeMillis()
                         checkForUpdates(pref.updateSource, notifyIfAvailable = true)
                     }
                 }
@@ -252,6 +261,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun onAppForegrounded() {
+        if (!_autoCheckUpdates.value) return
+        val now = System.currentTimeMillis()
+        if (now - lastAutoCheckMs >= 60_000L) {
+            lastAutoCheckMs = now
+            checkForUpdates(_updateSource.value, notifyIfAvailable = true)
+        }
+    }
+
     fun openUpdateDialog() {
         _showUpdateDialog.value = true
         if (_updateState.value is UpdateCheckState.Idle) {
@@ -263,10 +281,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _showUpdateDialog.value = false
     }
 
+    fun dismissUpdateBanner() {
+        _updateBannerDismissed.value = true
+    }
+
     fun toggleAutoCheckUpdates() {
         val next = !_autoCheckUpdates.value
         _autoCheckUpdates.value = next
         viewModelScope.launch { repository.setAutoCheckUpdates(next) }
+        val app = getApplication<Application>()
+        if (next) UpdateCheckJobService.schedule(app) else UpdateCheckJobService.cancel(app)
     }
 
     fun saveAndCheckUpdates(source: String) {
@@ -279,10 +303,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun checkForUpdates(source: String, notifyIfAvailable: Boolean) {
         viewModelScope.launch {
             _updateState.value = UpdateCheckState.Checking
-            val result = updateManager.checkForUpdate(source)
+            val result = updateManager.checkForUpdate(source, lastNotifiedVersion)
             _updateState.value = result
-            if (notifyIfAvailable && result is UpdateCheckState.Available) {
-                _events.emit("Update available: v${result.info.latestVersion}")
+            val resolvedRepo = when (result) {
+                is UpdateCheckState.Available -> result.info.resolvedRepo
+                is UpdateCheckState.UpToDate -> result.resolvedRepo
+                else -> ""
+            }
+            if (resolvedRepo.isNotBlank() && _updateSource.value.isBlank()) {
+                _updateSource.value = resolvedRepo
+                repository.setUpdateSource(resolvedRepo)
+            }
+            if (result is UpdateCheckState.Available) {
+                _updateBannerDismissed.value = false
+                if (notifyIfAvailable && result.info.latestVersion != lastNotifiedVersion) {
+                    lastNotifiedVersion = result.info.latestVersion
+                    repository.setLastNotifiedVersion(result.info.latestVersion)
+                    UpdateNotificationHelper.notifyUpdateAvailable(getApplication(), result.info)
+                    _events.emit("GitHub Update Available: v${result.info.latestVersion}")
+                }
             }
         }
     }

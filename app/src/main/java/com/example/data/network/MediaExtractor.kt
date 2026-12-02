@@ -41,18 +41,20 @@ class MediaExtractor(private val networkManager: NetworkManager) {
 
     fun isBdixCandidate(url: String): Boolean {
         val lower = url.lowercase()
-        val host = runCatching { URI(url).host?.lowercase() ?: "" }.getOrDefault("")
-        return lower.contains("bdix") ||
-            lower.contains("ftp") ||
-            host.startsWith("10.") ||
-            host.startsWith("172.") ||
+        val parsed = runCatching { URI(url) }.getOrNull()
+        val host = parsed?.host?.lowercase() ?: ""
+        val port = parsed?.port ?: -1
+        if (host.startsWith("10.") ||
             host.startsWith("192.168.") ||
+            host.startsWith("103.") ||
             host.endsWith(".local") ||
-            host.contains("circle") ||
-            host.contains("sam") ||
-            host.contains("dhakaflix") ||
-            host.contains("icc") ||
-            host.contains("nagordola")
+            Regex("""^172\.(1[6-9]|2\d|3[01])\.""").containsMatchIn(host) ||
+            Regex("""^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.""").containsMatchIn(host) ||
+            port in setOf(8080, 8081, 8096, 8888, 5000, 8000, 9000)
+        ) {
+            return true
+        }
+        return BDIX_KEYWORDS.any { kw -> lower.contains(kw) || host.contains(kw) }
     }
 
     suspend fun extract(
@@ -62,11 +64,49 @@ class MediaExtractor(private val networkManager: NetworkManager) {
         extraHeaders: Map<String, String> = emptyMap()
     ): List<ExtractedMedia> {
         val url = normalizeUrl(inputUrl)
-        val client = networkManager.buildClient(
-            network = if (bdixMode) networkManager.bdixNetwork() else null,
-            bdixMode = bdixMode
+        val isBdixTarget = isBdixCandidate(url)
+        val preferBdixNet = (bdixMode || isBdixTarget) && networkManager.bdixNetwork() != null
+
+        val primaryClient = networkManager.buildClient(
+            network = if (preferBdixNet) networkManager.bdixNetwork() else null,
+            bdixMode = bdixMode || isBdixTarget
         )
 
+        return try {
+            extractWithClient(primaryClient, url, options, extraHeaders, bdixBypass = bdixMode || isBdixTarget)
+        } catch (primaryErr: Exception) {
+            // Dual-path BDIX Bypass fallback:
+            // 1) If physical Wi-Fi/LAN network failed, retry on default active network.
+            // 2) If default network failed (e.g. VPN blocked BDIX), retry on physical Wi-Fi/LAN network.
+            val altNetwork = if (preferBdixNet) null else networkManager.bdixNetwork()
+            val canRetryAltNet = preferBdixNet || altNetwork != null
+            if (canRetryAltNet && !youtubeExtractor.isYouTubeUrl(url)) {
+                val altClient = networkManager.buildClient(network = altNetwork, bdixMode = bdixMode || isBdixTarget)
+                val altResult = runCatching {
+                    extractWithClient(altClient, url, options, extraHeaders, bdixBypass = bdixMode || isBdixTarget)
+                }.getOrNull()
+                if (altResult != null) return altResult
+            }
+
+            // 3) If BDIX / local IP server was entered with https:// and failed TLS/port, retry http://
+            if ((bdixMode || isBdixTarget) && url.startsWith("https://", true)) {
+                val httpUrl = "http://" + url.removePrefix("https://").removePrefix("HTTPS://")
+                val httpResult = runCatching {
+                    extractWithClient(primaryClient, httpUrl, options, extraHeaders, bdixBypass = true)
+                }.getOrNull()
+                if (httpResult != null) return httpResult
+            }
+            throw primaryErr
+        }
+    }
+
+    private suspend fun extractWithClient(
+        client: OkHttpClient,
+        url: String,
+        options: DownloadOptions,
+        extraHeaders: Map<String, String>,
+        bdixBypass: Boolean
+    ): List<ExtractedMedia> {
         if (youtubeExtractor.isYouTubeUrl(url)) {
             return youtubeExtractor.extract(client, url, options, ::resolveHls)
         }
@@ -77,11 +117,17 @@ class MediaExtractor(private val networkManager: NetworkManager) {
             return listOf(resolveHls(client, url, url, options, headers = mergedHeaders))
         }
 
-        val headProbe = runCatching { probeHeadOnly(client, url, mergedHeaders) }.getOrNull()
+        val probeAttempt = if (bdixBypass) {
+            runCatching { probeWithHeaderBypass(client, url, mergedHeaders) }.getOrNull()
+        } else {
+            runCatching { probeHeadOnly(client, url, mergedHeaders) to mergedHeaders }.getOrNull()
+        }
+        val headProbe = probeAttempt?.first
+        val workingHeaders = probeAttempt?.second ?: mergedHeaders
         val ct = headProbe?.contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
 
         if (ct.contains("mpegurl") || ct.contains("x-mpegurl")) {
-            return listOf(resolveHls(client, url, headProbe?.finalUrl ?: url, options, headers = mergedHeaders))
+            return listOf(resolveHls(client, url, headProbe?.finalUrl ?: url, options, headers = workingHeaders))
         }
 
         val isHtmlResponse = ct.startsWith("text/html") || ct.startsWith("application/xhtml")
@@ -109,17 +155,17 @@ class MediaExtractor(private val networkManager: NetworkManager) {
                     mimeType = mime,
                     totalBytes = headProbe.contentLength,
                     acceptRanges = headProbe.acceptRanges,
-                    headers = mergedHeaders
+                    headers = workingHeaders
                 )
             )
         }
 
         if (isDirectMediaUrl(url) && !isHtmlResponse) {
-            return listOf(probeDirectUrl(client, url, mergedHeaders))
+            return listOf(probeDirectUrl(client, url, workingHeaders))
         }
 
         // Otherwise fetch HTML page / BDIX directory index and extract verified media links
-        return extractFromHtmlPage(client, url, options)
+        return extractFromHtmlPage(client, url, options, workingHeaders)
     }
 
     private fun resolveHls(
@@ -210,16 +256,19 @@ class MediaExtractor(private val networkManager: NetworkManager) {
     private fun extractFromHtmlPage(
         client: OkHttpClient,
         url: String,
-        options: DownloadOptions
+        options: DownloadOptions,
+        initialHeaders: Map<String, String> = defaultHeaders(url)
     ): List<ExtractedMedia> {
-        val req = Request.Builder()
+        val reqBuilder = Request.Builder()
             .url(url)
-            .header("User-Agent", DEFAULT_BROWSER_UA)
+            .header("User-Agent", initialHeaders["User-Agent"] ?: DEFAULT_BROWSER_UA)
             .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
             .header("Accept-Language", "en-US,en;q=0.9")
-            .build()
+        initialHeaders.forEach { (k, v) ->
+            if (!k.equals("User-Agent", ignoreCase = true)) reqBuilder.header(k, v)
+        }
 
-        val (finalUrl, html) = client.newCall(req).execute().use { resp ->
+        val (finalUrl, html) = client.newCall(reqBuilder.build()).execute().use { resp ->
             if (!resp.isSuccessful) error("HTTP ${resp.code} while loading page")
             val text = resp.body?.string() ?: ""
             resp.request.url.toString() to text
@@ -264,6 +313,8 @@ class MediaExtractor(private val networkManager: NetworkManager) {
             regex.findAll(html).forEach { match ->
                 val raw = unescapeEmbeddedUrl(match.groupValues.getOrNull(1).orEmpty())
                 if (raw.isNotBlank() &&
+                    raw != "../" &&
+                    !raw.startsWith("?", true) &&
                     !raw.startsWith("blob:", true) &&
                     !raw.startsWith("data:", true) &&
                     !raw.endsWith(".js", true) &&
@@ -339,10 +390,10 @@ class MediaExtractor(private val networkManager: NetworkManager) {
             return resolveHls(client, sourceUrl, candidateUrl, options, pageTitle.ifBlank { null }, thumbUrl, subUrl, headers)
         }
 
-        val probe = probeHeadOnly(client, candidateUrl, headers)
+        val (probe, workingHeaders) = probeWithHeaderBypass(client, candidateUrl, headers)
         val ct = probe.contentType.substringBefore(';').trim().lowercase()
         if (ct.contains("mpegurl") || ct.contains("x-mpegurl")) {
-            return resolveHls(client, sourceUrl, probe.finalUrl, options, pageTitle.ifBlank { null }, thumbUrl, subUrl, headers)
+            return resolveHls(client, sourceUrl, probe.finalUrl, options, pageTitle.ifBlank { null }, thumbUrl, subUrl, workingHeaders)
         }
         // Reject webpages disguised behind candidate URLs
         if (ct.startsWith("text/html") || ct.startsWith("application/xhtml")) {
@@ -368,8 +419,41 @@ class MediaExtractor(private val networkManager: NetworkManager) {
             acceptRanges = probe.acceptRanges,
             thumbnailUrl = thumbUrl,
             subtitleUrl = subUrl,
-            headers = headers
+            headers = workingHeaders
         )
+    }
+
+    private fun probeWithHeaderBypass(
+        client: OkHttpClient,
+        url: String,
+        preferredHeaders: Map<String, String>
+    ): Pair<HeadProbeResult, Map<String, String>> {
+        val origin = runCatching {
+            val u = URI(url)
+            if (u.scheme != null && u.authority != null) "${u.scheme}://${u.authority}" else null
+        }.getOrNull()
+
+        val candidates = listOfNotNull(
+            preferredHeaders,
+            origin?.let {
+                mapOf(
+                    "User-Agent" to DEFAULT_BROWSER_UA,
+                    "Referer" to "$it/",
+                    "Origin" to it
+                )
+            },
+            mapOf("User-Agent" to DEFAULT_BROWSER_UA)
+        ).distinct()
+
+        var lastError: Exception? = null
+        for (hdrs in candidates) {
+            try {
+                return probeHeadOnly(client, url, hdrs) to hdrs
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw (lastError ?: IllegalStateException("Unable to probe media URL"))
     }
 
     private data class HeadProbeResult(
@@ -556,5 +640,15 @@ class MediaExtractor(private val networkManager: NetworkManager) {
     companion object {
         const val DEFAULT_BROWSER_UA =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+        private val BDIX_KEYWORDS = listOf(
+            "bdix", "ftp", "circle", "samonline", "dhakaflix", "icc", "nagordola",
+            "discovery", "roarzone", "crazyctg", "ctgfun", "ctgmovies", "bossbd",
+            "naturalbd", "amaderftp", "fnf", "dfnbd", "plusbd", "showtimebd",
+            "mojaloss", "cinehub", "dflix", "elaach", "moviefreak", "bhalobasha",
+            "tajpata", "skynet", "link3", "carnival", "amberit", "dotinternet",
+            "antbd", "mazebd", "timepassbd", "starplex", "alphamedia", "binodon",
+            "alphabd", "bdlan"
+        )
     }
 }

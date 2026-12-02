@@ -15,12 +15,13 @@ private val Context.dataStore by preferencesDataStore(name = "downloader_prefs")
 
 data class UserPreferencesState(
     val options: DownloadOptions = DownloadOptions(),
-    val bdixMode: Boolean = false,
+    val bdixMode: Boolean = true,
     val networkMerge: Boolean = false,
     val mergeThreads: Int = 4,
     val speedLimitMbPerSec: Int = 0, // 0 = Unlimited
     val updateSource: String = "",
-    val autoCheckUpdates: Boolean = true
+    val autoCheckUpdates: Boolean = true,
+    val lastNotifiedVersion: String = ""
 )
 
 class SettingsPreferences(private val context: Context) {
@@ -35,6 +36,7 @@ class SettingsPreferences(private val context: Context) {
         val SPEED_LIMIT_MB = intPreferencesKey("speed_limit_mb")
         val UPDATE_SOURCE = stringPreferencesKey("update_source")
         val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
+        val LAST_NOTIFIED_VERSION = stringPreferencesKey("last_notified_version")
     }
 
     val state: Flow<UserPreferencesState> = context.dataStore.data.map { prefs ->
@@ -48,12 +50,13 @@ class SettingsPreferences(private val context: Context) {
                 playlist = prefs[Keys.PLAYLIST] ?: false,
                 embedThumb = prefs[Keys.EMBED_THUMB] ?: true
             ),
-            bdixMode = prefs[Keys.BDIX_MODE] ?: false,
+            bdixMode = prefs[Keys.BDIX_MODE] ?: true,
             networkMerge = prefs[Keys.NETWORK_MERGE] ?: false,
             mergeThreads = (prefs[Keys.MERGE_THREADS] ?: 4).coerceIn(2, 8),
             speedLimitMbPerSec = (prefs[Keys.SPEED_LIMIT_MB] ?: 0).coerceIn(0, 50),
             updateSource = prefs[Keys.UPDATE_SOURCE] ?: "",
-            autoCheckUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: true
+            autoCheckUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: true,
+            lastNotifiedVersion = prefs[Keys.LAST_NOTIFIED_VERSION] ?: ""
         )
     }
 
@@ -88,5 +91,9 @@ class SettingsPreferences(private val context: Context) {
 
     suspend fun setAutoCheckUpdates(enabled: Boolean) {
         context.dataStore.edit { it[Keys.AUTO_CHECK_UPDATES] = enabled }
+    }
+
+    suspend fun setLastNotifiedVersion(version: String) {
+        context.dataStore.edit { it[Keys.LAST_NOTIFIED_VERSION] = version.trim() }
     }
 }

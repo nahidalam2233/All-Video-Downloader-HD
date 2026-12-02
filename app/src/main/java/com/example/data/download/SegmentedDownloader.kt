@@ -183,6 +183,25 @@ class SegmentedDownloader(
         network: Network?,
         onProgress: (Long, Long, Long, Int) -> Unit
     ) {
+        try {
+            executeSingleStream(url, outputFile, knownTotal, acceptRanges, network, onProgress)
+        } catch (e: java.io.IOException) {
+            if (network != null) {
+                executeSingleStream(url, outputFile, knownTotal, acceptRanges, null, onProgress)
+            } else {
+                throw e
+            }
+        }
+    }
+
+    private suspend fun executeSingleStream(
+        url: String,
+        outputFile: File,
+        knownTotal: Long,
+        acceptRanges: Boolean,
+        network: Network?,
+        onProgress: (Long, Long, Long, Int) -> Unit
+    ) {
         val client = networkManager.buildClient(network, bdixMode)
         val existingBytes = if (acceptRanges && outputFile.exists()) outputFile.length() else 0L
 

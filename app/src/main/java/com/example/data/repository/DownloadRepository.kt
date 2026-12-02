@@ -63,6 +63,7 @@ class DownloadRepository(private val app: Application) {
     suspend fun setSpeedLimitMbPerSec(limitMb: Int) = prefs.setSpeedLimitMbPerSec(limitMb)
     suspend fun setUpdateSource(source: String) = prefs.setUpdateSource(source)
     suspend fun setAutoCheckUpdates(enabled: Boolean) = prefs.setAutoCheckUpdates(enabled)
+    suspend fun setLastNotifiedVersion(version: String) = prefs.setLastNotifiedVersion(version)
 
     fun refreshNetwork() = networkManager.refreshSummary()
 
@@ -262,9 +263,10 @@ class DownloadRepository(private val app: Application) {
         var current = task
         dao.upsert(DownloadEntity.fromDomain(current))
 
+        val isBdixUrl = extractor.isBdixCandidate(media.mediaUrl) || extractor.isBdixCandidate(media.sourceUrl)
         val networks: List<Network?> = when {
+            isBdixUrl || (bdixMode && !networkMerge) -> listOf(networkManager.bdixNetwork())
             networkMerge -> networkManager.mergeNetworks()
-            bdixMode -> listOf(networkManager.bdixNetwork())
             else -> listOf(null)
         }
 

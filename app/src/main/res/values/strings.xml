@@ -15,7 +15,7 @@
     <string name="action_delete">Delete download</string>
     <string name="tab_downloader">Downloader</string>
     <string name="tab_library">Library</string>
-    <string name="mode_bdix">BDIX Mode</string>
+    <string name="mode_bdix">All BDIX Bypass</string>
     <string name="mode_merge">Network Merge</string>
     <string name="opt_subtitles">Subtitles</string>
     <string name="opt_playlist">Playlist</string>

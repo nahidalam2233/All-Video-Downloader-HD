@@ -149,11 +149,14 @@ fun InAppUpdateDialog(
                     }
 
                     is UpdateCheckState.UpToDate -> {
+                        val repoLabel = updateState.resolvedRepo.ifBlank {
+                            updateSource.ifBlank { BuildConfig.DEFAULT_UPDATE_REPO }
+                        }
                         Text(
-                            text = if (updateSource.isBlank()) {
-                                "Set your GitHub repo (owner/repo) or release JSON URL below to auto-check new releases, or check APKPure / Play Store directly."
+                            text = if (repoLabel.isNotBlank()) {
+                                "Up to date (v${updateState.currentVersion}) • Auto-synced with GitHub: $repoLabel"
                             } else {
-                                "You are on the latest version (v${updateState.currentVersion})."
+                                "You are on v${updateState.currentVersion}. Set your GitHub repo (owner/repo) below to auto-sync new pushes & releases."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -175,7 +178,7 @@ fun InAppUpdateDialog(
                     value = sourceField,
                     onValueChange = { sourceField = it },
                     label = { Text("GitHub Repo or Release JSON URL") },
-                    placeholder = { Text("owner/repo or https://...") },
+                    placeholder = { Text("Auto-detects GitHub repo or enter owner/repo") },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -188,8 +191,9 @@ fun InAppUpdateDialog(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "Auto-check on launch",
-                        style = MaterialTheme.typography.bodyMedium
+                        text = "Auto-sync & push notify on GitHub updates",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f)
                     )
                     Switch(
                         checked = autoCheckUpdates,

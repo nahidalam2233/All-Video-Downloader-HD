@@ -16,8 +16,14 @@ android {
     applicationId = "com.aistudio.videodownloader.krmxvp"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    val ciVersionCode = System.getenv("BUILD_VERSION_CODE")?.toIntOrNull() ?: 1
+    val ciVersionName = System.getenv("BUILD_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0"
+    val ciRepo = System.getenv("GITHUB_REPOSITORY")?.takeIf { it.isNotBlank() } ?: ""
+    val ciCommitSha = System.getenv("GITHUB_SHA")?.take(7).orEmpty()
+    versionCode = ciVersionCode
+    versionName = ciVersionName
+    buildConfigField("String", "DEFAULT_UPDATE_REPO", "\"$ciRepo\"")
+    buildConfigField("String", "BUILD_COMMIT_SHA", "\"$ciCommitSha\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

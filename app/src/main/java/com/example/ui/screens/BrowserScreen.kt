@@ -105,10 +105,16 @@ data class DetectedBrowserMedia(
 private val QUICK_BOOKMARKS = listOf(
     QuickBookmark("YouTube", "Videos, Shorts & Music", "https://m.youtube.com", Icons.Default.PlayCircle),
     QuickBookmark("Dailymotion", "HD Videos & Channels", "https://www.dailymotion.com", Icons.Default.Movie),
-    QuickBookmark("Vimeo", "HD Creator Streams", "https://vimeo.com", Icons.Default.Movie),
     QuickBookmark("Archive Video", "Public Domain Movies", "https://archive.org/details/movies", Icons.Default.Public),
     QuickBookmark("Google Search", "Find any media link", "https://www.google.com", Icons.Default.Search),
-    QuickBookmark("BDIX / Local IP", "Enter local FTP/HTTP IP", "http://172.16.", Icons.Default.Lan, prefillOnly = true)
+    QuickBookmark("CircleFTP (BDIX)", "ISP Peering Portal", "http://circleftp.net", Icons.Default.Lan),
+    QuickBookmark("DhakaFlix (BDIX)", "ISP Movie Server", "http://172.16.50.4", Icons.Default.Lan),
+    QuickBookmark("SamOnline (BDIX)", "ISP Media Portal", "http://172.16.50.7", Icons.Default.Lan),
+    QuickBookmark("ICC FTP (BDIX)", "ISP FTP Server", "http://10.16.100.244", Icons.Default.Lan),
+    QuickBookmark("Discovery FTP", "BDIX Media Hub", "http://discoveryftp.net", Icons.Default.Lan),
+    QuickBookmark("Nagordola (BDIX)", "BDIX Streaming", "http://nagordola.com.bd", Icons.Default.Lan),
+    QuickBookmark("RoarZone (BDIX)", "BDIX Media Server", "http://roarzone.info", Icons.Default.Lan),
+    QuickBookmark("Custom BDIX IP", "Enter local FTP/HTTP IP", "http://172.16.", Icons.Default.Lan, prefillOnly = true)
 )
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -475,6 +481,23 @@ fun BrowserScreen(
                                             }
                                             canGoBack = view?.canGoBack() == true
                                             canGoForward = view?.canGoForward() == true
+                                        }
+
+                                        override fun onReceivedError(
+                                            view: WebView?,
+                                            request: WebResourceRequest?,
+                                            error: android.webkit.WebResourceError?
+                                        ) {
+                                            super.onReceivedError(view, request, error)
+                                            val failingUrl = request?.url?.toString() ?: return
+                                            if (request.isForMainFrame && failingUrl.startsWith("https://", true)) {
+                                                val fallback = "http://" + failingUrl.removePrefix("https://").removePrefix("HTTPS://")
+                                                val isLocalOrBdix = Regex("""^https?://(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|103\.|.*(bdix|ftp|circle|dhakaflix|sam|icc|nagordola|discovery|roarzone))""", RegexOption.IGNORE_CASE)
+                                                    .containsMatchIn(failingUrl)
+                                                if (isLocalOrBdix) {
+                                                    view?.post { view.loadUrl(fallback) }
+                                                }
+                                            }
                                         }
 
                                         override fun shouldInterceptRequest(

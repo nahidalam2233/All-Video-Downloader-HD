@@ -31,6 +31,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Public
@@ -66,8 +67,16 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.Surface
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.update.UpdateCheckState
+import com.example.service.UpdateNotificationHelper
 import com.example.ui.components.InAppMediaPlayerDialog
 import com.example.ui.components.InAppUpdateDialog
 import com.example.ui.components.NetworkSettingsSheet
@@ -112,6 +121,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(UpdateNotificationHelper.EXTRA_OPEN_UPDATE_DIALOG, false) == true) {
+            vm.openUpdateDialog()
+        }
         if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
             val shared = intent.getStringExtra(Intent.EXTRA_TEXT)
             if (!shared.isNullOrBlank()) {
@@ -146,6 +158,11 @@ fun AllVideoDownloaderApp(
     val autoCheckUpdates by vm.autoCheckUpdates.collectAsStateWithLifecycle()
     val updateState by vm.updateState.collectAsStateWithLifecycle()
     val showUpdateDialog by vm.showUpdateDialog.collectAsStateWithLifecycle()
+    val updateBannerDismissed by vm.updateBannerDismissed.collectAsStateWithLifecycle()
+
+    LifecycleEventEffect(Lifecycle.Event.ON_START) {
+        vm.onAppForegrounded()
+    }
 
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -329,52 +346,100 @@ fun AllVideoDownloaderApp(
                     }
                 }
 
-                when (destination) {
-                    AppDestination.DOWNLOADER -> DownloaderScreen(
-                        tasks = tasks,
-                        options = options,
-                        bdix = bdix,
-                        merge = merge,
-                        mergeThreads = mergeThreads,
-                        networkSummary = networkSummary,
-                        totalSpeedBps = totalSpeedBps,
-                        sharedInitialText = sharedText,
-                        onConsumeSharedText = onConsumeSharedText,
-                        onSelectQuality = vm::setQuality,
-                        onToggleBdix = vm::toggleBdix,
-                        onToggleMerge = vm::toggleMerge,
-                        onToggleSubtitles = vm::toggleSubtitles,
-                        onTogglePlaylist = vm::togglePlaylist,
-                        onToggleThumb = vm::toggleEmbedThumb,
-                        onStartDownload = startDownloadWithPermission,
-                        onPause = vm::pause,
-                        onResume = vm::resume,
-                        onCancel = vm::cancel,
-                        onDelete = vm::delete,
-                        onOpen = { vm.openMedia(context, it) },
-                        onShare = { vm.shareMedia(context, it) },
-                        modifier = Modifier.weight(1f)
-                    )
+                Column(modifier = Modifier.weight(1f)) {
+                    val available = updateState as? UpdateCheckState.Available
+                    if (available != null && !updateBannerDismissed) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.SystemUpdate,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                Text(
+                                    text = "New GitHub update v${available.info.latestVersion}",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(onClick = { vm.openExternalUrl(context, available.info.releaseUrl) }) {
+                                    Text("Update")
+                                }
+                                IconButton(
+                                    onClick = vm::dismissUpdateBanner,
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Dismiss update banner",
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
 
-                    AppDestination.BROWSER -> BrowserScreen(
-                        currentUrl = browserUrl,
-                        options = options,
-                        onUrlChange = vm::setBrowserUrl,
-                        onSelectQuality = vm::setQuality,
-                        onInterceptDownload = startBrowserDownloadWithPermission,
-                        onExtractPageMedia = { pageUrl -> startDownloadWithPermission(pageUrl) },
-                        modifier = Modifier.weight(1f)
-                    )
+                    when (destination) {
+                        AppDestination.DOWNLOADER -> DownloaderScreen(
+                            tasks = tasks,
+                            options = options,
+                            bdix = bdix,
+                            merge = merge,
+                            mergeThreads = mergeThreads,
+                            networkSummary = networkSummary,
+                            totalSpeedBps = totalSpeedBps,
+                            sharedInitialText = sharedText,
+                            onConsumeSharedText = onConsumeSharedText,
+                            onSelectQuality = vm::setQuality,
+                            onToggleBdix = vm::toggleBdix,
+                            onToggleMerge = vm::toggleMerge,
+                            onToggleSubtitles = vm::toggleSubtitles,
+                            onTogglePlaylist = vm::togglePlaylist,
+                            onToggleThumb = vm::toggleEmbedThumb,
+                            onStartDownload = startDownloadWithPermission,
+                            onPause = vm::pause,
+                            onResume = vm::resume,
+                            onCancel = vm::cancel,
+                            onDelete = vm::delete,
+                            onOpen = { vm.openMedia(context, it) },
+                            onShare = { vm.shareMedia(context, it) },
+                            modifier = Modifier.weight(1f)
+                        )
 
-                    AppDestination.LIBRARY -> LibraryScreen(
-                        completedTasks = completedTasks,
-                        selectedFilter = libraryFilter,
-                        onSelectFilter = vm::selectLibraryFilter,
-                        onOpen = { vm.openMedia(context, it) },
-                        onShare = { vm.shareMedia(context, it) },
-                        onDelete = vm::delete,
-                        modifier = Modifier.weight(1f)
-                    )
+                        AppDestination.BROWSER -> BrowserScreen(
+                            currentUrl = browserUrl,
+                            options = options,
+                            onUrlChange = vm::setBrowserUrl,
+                            onSelectQuality = vm::setQuality,
+                            onInterceptDownload = startBrowserDownloadWithPermission,
+                            onExtractPageMedia = { pageUrl -> startDownloadWithPermission(pageUrl) },
+                            modifier = Modifier.weight(1f)
+                        )
+
+                        AppDestination.LIBRARY -> LibraryScreen(
+                            completedTasks = completedTasks,
+                            selectedFilter = libraryFilter,
+                            onSelectFilter = vm::selectLibraryFilter,
+                            onOpen = { vm.openMedia(context, it) },
+                            onShare = { vm.shareMedia(context, it) },
+                            onDelete = vm::delete,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
             }
         }

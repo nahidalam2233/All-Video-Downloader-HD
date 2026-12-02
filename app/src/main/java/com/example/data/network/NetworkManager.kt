@@ -122,13 +122,38 @@ class NetworkManager(context: Context) {
         refreshSummary()
     }
 
-    /** BDIX Mode: locks traffic to Wi-Fi / LAN ISP network, avoiding VPN or Cellular routing */
+    /**
+     * All BDIX Bypass: locates the physical Wi-Fi or Ethernet interface (explicitly excluding
+     * VPN tunnels) so BDIX/local ISP servers resolve via the ISP's local DHCP DNS and route
+     * directly over the LAN/ISP peering link even while a VPN or Private DNS is active.
+     */
     fun bdixNetwork(): Network? {
-        return _wifi.value ?: _ethernet.value
+        val tracked = _wifi.value ?: _ethernet.value
+        if (tracked != null) {
+            val caps = runCatching { cm.getNetworkCapabilities(tracked) }.getOrNull()
+            if (caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                return tracked
+            }
+        }
+        @Suppress("DEPRECATION")
+        return runCatching {
+            cm.allNetworks.firstOrNull { net ->
+                val caps = cm.getNetworkCapabilities(net) ?: return@firstOrNull false
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                    (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+            }
+        }.getOrNull()
+    }
+
+    fun hasVpnActive(): Boolean {
+        val active = cm.activeNetwork ?: return false
+        val caps = runCatching { cm.getNetworkCapabilities(active) }.getOrNull() ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
     }
 
     fun mergeNetworks(): List<Network?> {
-        val list = listOfNotNull(_wifi.value, _ethernet.value, _cell.value).distinct()
+        val list = listOfNotNull(bdixNetwork(), _wifi.value, _ethernet.value, _cell.value).distinct()
         return list.ifEmpty { listOf(cm.activeNetwork) }
     }
 
@@ -136,6 +161,7 @@ class NetworkManager(context: Context) {
         val active = cm.activeNetwork
         val activeCaps = active?.let { runCatching { cm.getNetworkCapabilities(it) }.getOrNull() }
         val wifiActive = _wifi.value != null ||
+            bdixNetwork() != null ||
             activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
         val cellActive = _cell.value != null ||
             activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
@@ -155,7 +181,7 @@ class NetworkManager(context: Context) {
     }
 
     fun buildClient(network: Network?, bdixMode: Boolean): OkHttpClient {
-        val timeoutSec = if (bdixMode) 20L else 45L
+        val timeoutSec = if (bdixMode) 25L else 45L
         val builder = OkHttpClient.Builder()
             .connectTimeout(timeoutSec, TimeUnit.SECONDS)
             .readTimeout(60L, TimeUnit.SECONDS)
